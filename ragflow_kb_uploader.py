@@ -16,7 +16,7 @@ from typing import Any, Callable
 import requests
 
 from crawl_common import wait_while_paused
-from crawler_state import CrawlerState
+from crawler_state import SOURCES, CrawlerState
 
 logger = logging.getLogger(__name__)
 
@@ -1591,8 +1591,10 @@ def run_scheduled_uploads(
     immediate: bool = False,
     stop_event: threading.Event | None = None,
     pause_event: threading.Event | None = None,
+    sources: list[str] | None = None,
 ) -> dict[str, int]:
-    """按配置对中纪检、校纪检两个库执行最新版本上传。"""
+    """按配置上传最新版本；sources 为空时上传中纪检、校纪检、党办规范三个库。"""
+    selected = set(SOURCES if sources is None else sources)
     rag_cfg = config.get("ragflow", {})
     up_cfg = config.get("upload", {})
     min_age = int(up_cfg.get("min_age_days", 3))
@@ -1610,51 +1612,97 @@ def run_scheduled_uploads(
     )
 
     uploader = RagflowKbUploader(rag_cfg["base_url"], rag_cfg["api_key"])
-    ccdi_id = uploader.ensure_dataset_id(
-        rag_cfg.get("dataset_name_ccdi", "中纪检"),
-        rag_cfg.get("dataset_id_ccdi", ""),
-        chunk_method=chunk_method,
-        chunk_token_num=chunk_token,
+    ccdi_id = (
+        uploader.ensure_dataset_id(
+            rag_cfg.get("dataset_name_ccdi", "中纪检"),
+            rag_cfg.get("dataset_id_ccdi", ""),
+            chunk_method=chunk_method,
+            chunk_token_num=chunk_token,
+        )
+        if "ccdi" in selected
+        else ""
     )
-    bit_id = uploader.ensure_dataset_id(
-        rag_cfg.get("dataset_name_bit", "校纪检"),
-        rag_cfg.get("dataset_id_bit", ""),
-        chunk_method=chunk_method,
-        chunk_token_num=chunk_token,
+    bit_id = (
+        uploader.ensure_dataset_id(
+            rag_cfg.get("dataset_name_bit", "校纪检"),
+            rag_cfg.get("dataset_id_bit", ""),
+            chunk_method=chunk_method,
+            chunk_token_num=chunk_token,
+        )
+        if "bit" in selected
+        else ""
+    )
+    dzb_id = (
+        uploader.ensure_dataset_id(
+            rag_cfg.get("dataset_name_dzb", "党办规范性文件"),
+            rag_cfg.get("dataset_id_dzb", ""),
+            chunk_method=chunk_method,
+            chunk_token_num=chunk_token,
+        )
+        if "dzb" in selected
+        else ""
     )
 
     return {
-        "ccdi": upload_pending_for_source(
-            "ccdi",
-            state,
-            uploader,
-            ccdi_id,
-            min_age_days=min_age,
-            max_age_days=max_age,
-            immediate=immediate,
-            stop_event=stop_event,
-            pause_event=pause_event,
-            max_parsing_documents=max_parsing,
-            parse_poll_seconds=poll_seconds,
-            parse_retry_rounds=retry_rounds,
-            parse_retry_interval_seconds=retry_interval_seconds,
-            upload_batch_size=batch_size,
+        "ccdi": (
+            upload_pending_for_source(
+                "ccdi",
+                state,
+                uploader,
+                ccdi_id,
+                min_age_days=min_age,
+                max_age_days=max_age,
+                immediate=immediate,
+                stop_event=stop_event,
+                pause_event=pause_event,
+                max_parsing_documents=max_parsing,
+                parse_poll_seconds=poll_seconds,
+                parse_retry_rounds=retry_rounds,
+                parse_retry_interval_seconds=retry_interval_seconds,
+                upload_batch_size=batch_size,
+            )
+            if "ccdi" in selected
+            else 0
         ),
-        "bit": upload_pending_for_source(
-            "bit",
-            state,
-            uploader,
-            bit_id,
-            min_age_days=min_age,
-            max_age_days=max_age,
-            immediate=immediate,
-            stop_event=stop_event,
-            pause_event=pause_event,
-            max_parsing_documents=max_parsing,
-            parse_poll_seconds=poll_seconds,
-            parse_retry_rounds=retry_rounds,
-            parse_retry_interval_seconds=retry_interval_seconds,
-            upload_batch_size=batch_size,
+        "bit": (
+            upload_pending_for_source(
+                "bit",
+                state,
+                uploader,
+                bit_id,
+                min_age_days=min_age,
+                max_age_days=max_age,
+                immediate=immediate,
+                stop_event=stop_event,
+                pause_event=pause_event,
+                max_parsing_documents=max_parsing,
+                parse_poll_seconds=poll_seconds,
+                parse_retry_rounds=retry_rounds,
+                parse_retry_interval_seconds=retry_interval_seconds,
+                upload_batch_size=batch_size,
+            )
+            if "bit" in selected
+            else 0
+        ),
+        "dzb": (
+            upload_pending_for_source(
+                "dzb",
+                state,
+                uploader,
+                dzb_id,
+                min_age_days=min_age,
+                max_age_days=max_age,
+                immediate=immediate,
+                stop_event=stop_event,
+                pause_event=pause_event,
+                max_parsing_documents=max_parsing,
+                parse_poll_seconds=poll_seconds,
+                parse_retry_rounds=retry_rounds,
+                parse_retry_interval_seconds=retry_interval_seconds,
+                upload_batch_size=batch_size,
+            )
+            if "dzb" in selected
+            else 0
         ),
     }
 
@@ -1666,16 +1714,17 @@ def migrate_dataset_libraries(
     *,
     stop_event: threading.Event | None = None,
     pause_event: threading.Event | None = None,
-    dataset_created_callback: Callable[[str, str], None] | None = None,
+    dataset_created_callback: Callable[..., None] | None = None,
 ) -> dict[str, Any]:
-    """删除并重建两个知识库，再把当前最新版本重新上传。"""
+    """删除并重建三个知识库，再把当前最新版本重新上传。"""
     rag_cfg = config.get("ragflow", {}) or {}
     names = (
         str(rag_cfg.get("dataset_name_ccdi") or "中纪检"),
         str(rag_cfg.get("dataset_name_bit") or "校纪检"),
+        str(rag_cfg.get("dataset_name_dzb") or "党办规范性文件"),
     )
-    if names[0] == names[1]:
-        raise RuntimeError("中纪检和校纪检不能使用同一个知识库名称")
+    if len(set(names)) != len(names):
+        raise RuntimeError("中纪检、校纪检、党办规范不能使用相同的知识库名称")
     all_datasets = uploader.list_datasets()
     by_id = {
         str(ds.get("id")): dict(ds)
@@ -1684,9 +1733,13 @@ def migrate_dataset_libraries(
     }
     ids: set[str] = set()
     for label, name, configured in zip(
-        ("ccdi", "bit"),
+        ("ccdi", "bit", "dzb"),
         names,
-        (rag_cfg.get("dataset_id_ccdi"), rag_cfg.get("dataset_id_bit")),
+        (
+            rag_cfg.get("dataset_id_ccdi"),
+            rag_cfg.get("dataset_id_bit"),
+            rag_cfg.get("dataset_id_dzb"),
+        ),
     ):
         if configured:
             configured_ds = by_id.get(str(configured))
@@ -1707,7 +1760,7 @@ def migrate_dataset_libraries(
         status="running",
         current=0,
         total=0,
-        message="迁库：正在删除原中纪检、校纪检库…",
+        message="迁库：正在删除原中纪检、校纪检、党办规范库…",
     )
     state.set_dataset_migration(
         status="running", old_dataset_ids=sorted(ids), started_at=datetime.now().isoformat()
@@ -1741,15 +1794,18 @@ def migrate_dataset_libraries(
     }
     ccdi_id = dataset_map[names[0]]
     bit_id = dataset_map[names[1]]
+    dzb_id = dataset_map[names[2]]
     rag_cfg["dataset_id_ccdi"] = ccdi_id
     rag_cfg["dataset_id_bit"] = bit_id
+    rag_cfg["dataset_id_dzb"] = dzb_id
     state.set_dataset_migration(
         status="uploading",
         dataset_id_ccdi=ccdi_id,
         dataset_id_bit=bit_id,
+        dataset_id_dzb=dzb_id,
     )
     if dataset_created_callback:
-        dataset_created_callback(ccdi_id, bit_id)
+        dataset_created_callback(ccdi_id, bit_id, dzb_id)
     state.reset_uploads_for_dataset_migration()
 
     up_cfg = config.get("upload", {}) or {}
@@ -1795,12 +1851,29 @@ def migrate_dataset_libraries(
             parse_retry_interval_seconds=retry_interval_seconds,
             upload_batch_size=batch_size,
         ),
+        "dzb": upload_pending_for_source(
+            "dzb",
+            state,
+            uploader,
+            dzb_id,
+            min_age_days=0,
+            max_age_days=int(up_cfg.get("max_age_days", 4)),
+            immediate=True,
+            stop_event=stop_event,
+            pause_event=pause_event,
+            max_parsing_documents=max_parsing,
+            parse_poll_seconds=poll_seconds,
+            parse_retry_rounds=retry_rounds,
+            parse_retry_interval_seconds=retry_interval_seconds,
+            upload_batch_size=batch_size,
+        ),
     }
     stopped = bool(stop_event and stop_event.is_set())
     state.set_dataset_migration(
         status="interrupted" if stopped else "done",
         dataset_id_ccdi=ccdi_id,
         dataset_id_bit=bit_id,
+        dataset_id_dzb=dzb_id,
         uploaded=counts,
         error="新库已创建，但重新上传被终止；再次上传即可继续" if stopped else "",
         finished_at=datetime.now().isoformat(),
@@ -1808,6 +1881,7 @@ def migrate_dataset_libraries(
     return {
         "dataset_id_ccdi": ccdi_id,
         "dataset_id_bit": bit_id,
+        "dataset_id_dzb": dzb_id,
         "uploaded": counts,
         "stopped": stopped,
     }
@@ -1923,8 +1997,8 @@ def _normalize_run(doc: dict) -> str:
 
 def _date_progress_from_snapshot(snapshot: dict[str, Any]) -> dict[str, dict[str, int]]:
     result = {
-        "ccdi": {"total": 0, "dated": 0, "missing": 0, "filename_dated": 0},
-        "bit": {"total": 0, "dated": 0, "missing": 0, "filename_dated": 0},
+        source: {"total": 0, "dated": 0, "missing": 0, "filename_dated": 0}
+        for source in SOURCES
     }
     for doc_key, meta in (snapshot.get("documents") or {}).items():
         if not isinstance(meta, dict):
@@ -2000,7 +2074,7 @@ def _count_dataset_docs(base_url: str, headers: dict, dataset_id: str) -> dict[s
 def get_agent_status(
     config: dict[str, Any], state: CrawlerState | None = None
 ) -> dict[str, Any]:
-    """只读查询学科智能体（RAGFlow）连接状态与两个知识库的文档状态统计。"""
+    """只读查询学科智能体（RAGFlow）连接状态与各知识库的文档状态统计。"""
     rag_cfg = config.get("ragflow", {})
     base_url = (rag_cfg.get("base_url") or "").rstrip("/")
     api_key = rag_cfg.get("api_key") or ""
@@ -2011,6 +2085,7 @@ def get_agent_status(
         "api_key_masked": _mask_api_key(api_key),
         "dataset_name_ccdi": rag_cfg.get("dataset_name_ccdi", "中纪检"),
         "dataset_name_bit": rag_cfg.get("dataset_name_bit", "校纪检"),
+        "dataset_name_dzb": rag_cfg.get("dataset_name_dzb", "党办规范性文件"),
         "error": None,
         "datasets": [],
     }
@@ -2075,15 +2150,33 @@ def get_agent_status(
                 return ds.get("id"), ds.get("document_count")
         return None, None
 
-    for label, name, configured_id in (
-        ("中纪检", rag_cfg.get("dataset_name_ccdi", "中纪检"), rag_cfg.get("dataset_id_ccdi", "")),
-        ("校纪检", rag_cfg.get("dataset_name_bit", "校纪检"), rag_cfg.get("dataset_id_bit", "")),
+    for source_key, label, name, configured_id in (
+        (
+            "ccdi",
+            "中纪检",
+            rag_cfg.get("dataset_name_ccdi", "中纪检"),
+            rag_cfg.get("dataset_id_ccdi", ""),
+        ),
+        (
+            "bit",
+            "校纪检",
+            rag_cfg.get("dataset_name_bit", "校纪检"),
+            rag_cfg.get("dataset_id_bit", ""),
+        ),
+        (
+            "dzb",
+            "党办规范",
+            rag_cfg.get("dataset_name_dzb", "党办规范性文件"),
+            rag_cfg.get("dataset_id_dzb", ""),
+        ),
     ):
         dataset_id, doc_count = resolve_dataset(name, configured_id)
         if not dataset_id:
             result["datasets"].append(
                 {
+                    "source": source_key,
                     "name": label,
+                    "dataset_name": name,
                     "dataset_id": "",
                     "found": False,
                     "total": 0,
@@ -2117,7 +2210,9 @@ def get_agent_status(
             )
         result["datasets"].append(
             {
+                "source": source_key,
                 "name": label,
+                "dataset_name": name,
                 "dataset_id": dataset_id,
                 "found": True,
                 "total": total,

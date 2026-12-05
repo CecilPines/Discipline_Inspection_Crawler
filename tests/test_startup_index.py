@@ -241,11 +241,11 @@ class StartupIndexTests(unittest.TestCase):
             with patch.object(
                 controller,
                 "run_date_index_maintenance",
-                return_value={"ccdi": True, "bit": True, "errors": {}},
+                return_value={"ccdi": True, "bit": True, "dzb": True, "errors": {}},
             ) as run:
                 controller.prepare_version_index_on_startup()
             run.assert_called_once_with(
-                ("ccdi", "bit"), force_full_dates=True
+                ("ccdi", "bit", "dzb"), force_full_dates=True
             )
 
     def test_saved_first_run_intent_survives_startup_reconciliation_clear(self):
@@ -259,13 +259,13 @@ class StartupIndexTests(unittest.TestCase):
             with patch.object(
                 controller,
                 "run_date_index_maintenance",
-                return_value={"ccdi": True, "bit": True, "errors": {}},
+                return_value={"ccdi": True, "bit": True, "dzb": True, "errors": {}},
             ) as run:
                 controller.prepare_version_index_on_startup(
                     force_full_dates=True
                 )
             run.assert_called_once_with(
-                ("ccdi", "bit"), force_full_dates=True
+                ("ccdi", "bit", "dzb"), force_full_dates=True
             )
 
     def test_completed_date_maintenance_keeps_unmatched_audit_fields(self):
@@ -327,7 +327,7 @@ class StartupIndexTests(unittest.TestCase):
             state = CrawlerState(root / "crawler_state.json")
             state.set_all_maintenance_flags(True)
             controller = self._controller(root, state)
-            controller._last_crawl_results = {"ccdi": 0, "bit": 0}
+            controller._last_crawl_results = {"ccdi": 0, "bit": 0, "dzb": 0}
             with patch.object(controller, "run_date_index_maintenance") as run, patch.object(
                 controller, "upload_now_sync"
             ) as upload:

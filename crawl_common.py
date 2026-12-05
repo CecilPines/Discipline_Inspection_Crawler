@@ -194,6 +194,15 @@ def resolve_bit_delay_range(crawl_cfg: dict[str, Any]) -> tuple[float, float]:
     return _resolve_range(low, high, default=(0.5, 1.0))
 
 
+def resolve_dzb_delay_range(crawl_cfg: dict[str, Any]) -> tuple[float, float]:
+    """党办规范每个 PDF 之间的随机间隔区间（秒），默认 0.3~0.8 秒（直接下载，无反爬）。"""
+    low = crawl_cfg.get("dzb_request_delay_min_seconds")
+    high = crawl_cfg.get("dzb_request_delay_max_seconds")
+    if low is None and high is None:
+        return (0.3, 0.8)
+    return _resolve_range(low, high, default=(0.3, 0.8))
+
+
 def resolve_detail_delay_range(crawl_cfg: dict[str, Any]) -> tuple[float, float]:
     """中纪检每导出一条详情页后额外停顿的区间（秒），默认 1~2 秒。"""
     return _resolve_range(

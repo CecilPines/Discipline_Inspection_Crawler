@@ -45,6 +45,9 @@ crawl:
   # 校纪检（无可见反爬），可以短一些
   bit_request_delay_min_seconds: 0.5
   bit_request_delay_max_seconds: 0.8
+  # 党办规范（dzb，直接下载原始 PDF，无反爬），每个文件之间随机间隔
+  dzb_request_delay_min_seconds: 0.3
+  dzb_request_delay_max_seconds: 0.8
   # 中纪检每「导出一条详情页」之后再额外歇 1~2 秒（不含上面的每条间隔）
   detail_page_delay_min_seconds: 1.0
   detail_page_delay_max_seconds: 8.0
@@ -75,7 +78,7 @@ crawl:
   skipped_category_retry_minutes: 30
   # 同一批跳过分类最多自动重试几轮（0 = 不限轮数）
   skipped_category_retry_max_rounds: 3
-  # 中纪检与校纪检是否并行爬取（true=并行，false=依次爬取）
+  # 中纪检与校纪检、党办规范是否并行爬取（true=并行，false=依次爬取）
   parallel_sources: true
   # PDF 渲染缩放（1.0=原始大小；校纪检默认 0.9，避免内容超出右边界）
   pdf_scale_ccdi: 1.0
@@ -100,6 +103,11 @@ schedule:
 
 # 本地 PDF 保留满 N 天后上传至 RAGFlow
 upload:
+  # 任务模式（界面「运行控制」三选一）：
+  #   crawl_only   = 仅爬取（爬完不上传）
+  #   upload_only  = 仅上传（不爬取；没有版本索引时先建立，再上传本地未上传文件）
+  #   crawl_upload = 爬取并自动上传（默认）
+  task_mode: "upload_only"
   # 上传方式：auto=爬取结束后按策略自动上传（默认）；manual=只在界面点「立即上传」时上传
   mode: "auto"
   # 运行模式的上传策略：
@@ -119,15 +127,18 @@ upload:
 
 # RAGFlow（与 ragflow_kb_manager.py 中接口一致，可通过环境变量 RAGFLOW_API_KEY 覆盖）
 ragflow:
-  base_url: "http://10.1.1.126:9222/api/v1"
-  api_key: "ragflow-Y4ZTAzZDkyY2I2MDExZjE4ZGI3OWUzMG"
+  base_url: "http://10.108.25.163:9222/api/v1"
+  api_key: "ragflow-Y1M2I1MTU2ZWU0NDExZjFiYzExOWVjZG"
   dataset_name_ccdi: "中纪检"
   dataset_name_bit: "校纪检"
+  # 党委办公室/行政办公室「规范性文件」单独一个库
+  dataset_name_dzb: "党办规范性文件"
   chunk_method: "laws"
   chunk_token_num: 512
   # 若知识库已存在，填写 ID 可跳过自动创建
   dataset_id_ccdi: ""
   dataset_id_bit: ""
+  dataset_id_dzb: ""
 
 # 监控 UI
 monitor:

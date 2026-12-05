@@ -157,23 +157,44 @@ def _parse_declared_total(html: str) -> int | None:
         return None
 
 
-def collect_bit_items(index_html: str | None = None) -> tuple[list[BitListItem], int | None]:
-    """返回 (全部条目, 页面声明的总数「共 N 条」)。"""
+def collect_bit_pages(
+    index_html: str | None = None,
+) -> tuple[list[BitListItem], int | None, dict[str, int], dict[int, int]]:
+    """返回 (全部条目, 声明总数, 条目→页码, 页码→该页条数)。
+
+    页码从 1 开始，和站点 ``index.htm`` / ``index2.htm`` 的顺序一致；
+    同一链接在后续页重复出现时只算第一次。
+    """
     index_html = index_html if index_html is not None else _fetch_html(BIT_INDEX)
     declared_total = _parse_declared_total(index_html)
     all_items: list[BitListItem] = []
     seen: set[str] = set()
-    for page_url in _list_page_urls(index_html):
+    page_of_slug: dict[str, int] = {}
+    page_totals: dict[int, int] = {}
+    for page_no, page_url in enumerate(_list_page_urls(index_html), start=1):
         html = index_html if page_url == BIT_INDEX else _fetch_html(page_url)
+        unique = 0
         for item in _parse_list_page(html):
             if item.slug in seen:
                 continue
             seen.add(item.slug)
             all_items.append(item)
+            page_of_slug[item.slug] = page_no
+            unique += 1
+        page_totals[page_no] = unique
     logger.info(
-        "校纪检列表：页面声明 %s 条，实际解析 %s 条", declared_total, len(all_items)
+        "校纪检列表：页面声明 %s 条，实际解析 %s 条（%s 页）",
+        declared_total,
+        len(all_items),
+        len(page_totals),
     )
-    return all_items, declared_total
+    return all_items, declared_total, page_of_slug, page_totals
+
+
+def collect_bit_items(index_html: str | None = None) -> tuple[list[BitListItem], int | None]:
+    """返回 (全部条目, 页面声明的总数「共 N 条」)。"""
+    items, declared_total, _, _ = collect_bit_pages(index_html)
+    return items, declared_total
 
 
 def _bit_filename(seq: int, title: str, publish_date: str = "") -> str:
@@ -194,7 +215,9 @@ def backfill_bit_publish_dates(
     bit_rows = [
         meta
         for key, meta in before.items()
-        if str(key).startswith("bit:") and isinstance(meta, dict)
+        if str(key).startswith("bit:")
+        and isinstance(meta, dict)
+        and str(meta.get("pdf_path") or "").strip()
     ]
     bit_total = len(bit_rows)
     dated_count = sum(1 for meta in bit_rows if meta.get("publish_date"))
@@ -382,7 +405,12 @@ def crawl_bit_jwjc_regulations(
             declared_total,
         )
     state.set_progress("bit", status="running", message="正在收集列表…", note="")
-    catalog_all, declared_total = collect_bit_items(index_html)
+    catalog_all, declared_total, page_of_slug, page_totals = collect_bit_pages(
+        index_html
+    )
+    page_slugs: dict[int, list[str]] = {}
+    for slug, page_no in page_of_slug.items():
+        page_slugs.setdefault(page_no, []).append(slug)
     # 站点列表顺序 → 编号（1 起），用于文件名前缀，方便和 index*.htm 上的顺序对照
     seq_by_slug = {item.slug: idx + 1 for idx, item in enumerate(catalog_all)}
     # 运行模式总数优先用页面直接显示的「共 N 条」，取不到时退回实际解析条数
@@ -394,6 +422,48 @@ def crawl_bit_jwjc_regulations(
     )
     # 每次都要核对标题与日期。总数不变也可能发生“同条数替换”，不能仅凭 total 跳过。
     known = state.snapshot().get("documents", {})
+    crawled_slugs: set[str] = {
+        slug
+        for slug in page_of_slug
+        if isinstance(known.get(f"bit:{slug}"), dict)
+        and path_exists(Path(known[f"bit:{slug}"].get("pdf_path") or ""))
+    }
+    failed_slugs: set[str] = set()
+
+    def bit_page_rows(current_page: int | None = None) -> list[dict]:
+        """按网页分页给出「已爬 / 该页总数 / 状态 / 待重试」，供界面进度表使用。"""
+        rows = []
+        for page_no in sorted(page_totals):
+            slugs = page_slugs.get(page_no, [])
+            total = int(page_totals.get(page_no, 0))
+            crawled = sum(1 for slug in slugs if slug in crawled_slugs)
+            if current_page == page_no:
+                status = "running"
+            elif total and crawled >= total:
+                status = "done"
+            elif crawled:
+                status = "partial"
+            else:
+                status = "pending"
+            rows.append(
+                {
+                    "page": page_no,
+                    "total": total,
+                    "crawled": crawled,
+                    "status": status,
+                    "retry": sum(1 for slug in slugs if slug in failed_slugs),
+                }
+            )
+        return rows
+
+    state.set_progress(
+        "bit",
+        extra={
+            "pages": bit_page_rows(),
+            "page_count": len(page_totals),
+            "current_page": 0,
+        },
+    )
     old_signatures = state.get_source_entry_signatures("bit")
     signatures: dict[str, dict] = {}
     pending_items: list[tuple[BitListItem, bool]] = []
@@ -469,6 +539,7 @@ def crawl_bit_jwjc_regulations(
             message=(
                 f"完成，本次新增 0 个（已逐条核对 {len(catalog_all)} 条标题与日期）"
             ),
+            extra={"pages": bit_page_rows(), "current_page": 0},
         )
         if declared_total is not None:
             state.set_source_total("bit", declared_total)
@@ -512,8 +583,17 @@ def crawl_bit_jwjc_regulations(
                 break
 
             doc_key = f"bit:{item.slug}"
+            current_page = page_of_slug.get(item.slug, 0)
             msg = f"[{done + 1}/{total}] {item.title}"
-            state.set_progress("bit", current=done, message=msg)
+            state.set_progress(
+                "bit",
+                current=done,
+                message=msg,
+                extra={
+                    "pages": bit_page_rows(current_page),
+                    "current_page": current_page,
+                },
+            )
             if progress_callback:
                 progress_callback(done + 1, total, msg)
 
@@ -547,7 +627,15 @@ def crawl_bit_jwjc_regulations(
                     aborted = True
                     break
                 logger.exception("导出失败 %s", item.detail_url)
-                state.set_progress("bit", message=f"失败 {item.detail_url}: {exc}")
+                failed_slugs.add(item.slug)
+                state.set_progress(
+                    "bit",
+                    message=f"失败 {item.detail_url}: {exc}",
+                    extra={
+                        "pages": bit_page_rows(current_page),
+                        "current_page": current_page,
+                    },
+                )
                 continue
 
             existing_now = state.snapshot()["documents"].get(doc_key)
@@ -591,6 +679,8 @@ def crawl_bit_jwjc_regulations(
                 "publish_date": parse_date_value(item.publish_date),
                 "url": item.detail_url,
             }
+            crawled_slugs.add(item.slug)
+            failed_slugs.discard(item.slug)
 
             if delay_range[1] > 0:
                 sleep_with_stop(random_delay(delay_range), stop_event, pause_event)
@@ -604,5 +694,9 @@ def crawl_bit_jwjc_regulations(
         # 完整跑完一遍（首次运行据此判断能否收尾）
         state.mark_pass_done("bit")
     state.set_source_entry_signatures("bit", confirmed_signatures)
+    state.set_progress(
+        "bit",
+        extra={"pages": bit_page_rows(), "current_page": 0},
+    )
     state.set_last_crawl("bit")
     return new_count

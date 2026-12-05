@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""统计 data 目录里 中纪检 / 校纪检 的文件数量。
+"""统计 data 目录里 中纪检 / 校纪检 / 党办规范 的文件数量。
 
 用法：
     .venv/bin/python count_files.py                 # 读 config.yaml 的 output_dir
     .venv/bin/python count_files.py --dir data/regulations
     .venv/bin/python count_files.py --all-files     # 连非 PDF 一起数
-    .venv/bin/python count_files.py --detail        # 中纪检按子分类细分
+    .venv/bin/python count_files.py --detail        # 按分类/子分类细分
 
 只读脚本，不会修改任何文件。
 """
@@ -17,7 +17,7 @@ import json
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent
-SOURCES = ("中纪检", "校纪检")
+SOURCES = ("中纪检", "校纪检", "党办规范")
 
 
 def load_output_dir() -> Path:
@@ -37,7 +37,7 @@ def load_output_dir() -> Path:
 
 
 def find_source_dir(base: Path, name: str) -> Path | None:
-    """在 base 下找 中纪检 / 校纪检 目录（兼容把 data 直接指过来）。"""
+    """在 base 下找来源目录（兼容把 data 直接指过来）。"""
     direct = base / name
     if direct.is_dir():
         return direct
@@ -77,7 +77,7 @@ def registered_counts(*bases: Path) -> dict[str, int] | None:
             snap = json.loads(state_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             continue
-        counts = {"ccdi": 0, "bit": 0}
+        counts = {"ccdi": 0, "bit": 0, "dzb": 0}
         for meta in (snap.get("documents") or {}).values():
             source = meta.get("source")
             if source in counts:
@@ -87,7 +87,7 @@ def registered_counts(*bases: Path) -> dict[str, int] | None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="统计中纪检 / 校纪检的文件数量")
+    parser = argparse.ArgumentParser(description="统计中纪检 / 校纪检 / 党办规范的文件数量")
     parser.add_argument(
         "--dir",
         type=Path,
@@ -102,7 +102,7 @@ def main() -> None:
     parser.add_argument(
         "--detail",
         action="store_true",
-        help="中纪检按子分类细分列出",
+        help="按分类/子分类细分列出",
     )
     args = parser.parse_args()
 
@@ -135,9 +135,9 @@ def main() -> None:
     reg = registered_counts(base, *sorted(parent_dirs))
     if reg is not None:
         print(
-            f"（状态文件登记：中纪检 {reg['ccdi']} · 校纪检 {reg['bit']}）"
+            f"（状态文件登记：中纪检 {reg['ccdi']} · 校纪检 {reg['bit']} · 党办规范 {reg['dzb']}）"
         )
-        for name, key in (("中纪检", "ccdi"), ("校纪检", "bit")):
+        for name, key in (("中纪检", "ccdi"), ("校纪检", "bit"), ("党办规范", "dzb")):
             diff = totals.get(name, 0) - reg[key]
             if diff:
                 print(f"  {name}：磁盘比登记多 {diff} 个" if diff > 0 else f"  {name}：磁盘比登记少 {-diff} 个")

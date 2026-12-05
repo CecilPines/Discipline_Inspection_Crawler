@@ -10,6 +10,7 @@ from functools import wraps
 from flask import Flask, jsonify, render_template_string, request
 
 from crawl_ccdi_regulations import CCDI_CATEGORY_PATHS
+from backup_migrator import BackupMigrationController
 
 logger = logging.getLogger(__name__)
 
@@ -432,56 +433,605 @@ HTML_TEMPLATE = """
     .cfg-val { color: #111827; font-family: Consolas, "Courier New", monospace; word-break: break-all; }
     #ctl_status { margin-top: 10px; font-size: 13px; }
     .hint { font-size: 12px; color: #9aa3af; margin-top: 8px; line-height: 1.6; }
+    /* =========================================================
+       v2 蓝白主题：左侧导航 + 顶栏 + 面板化布局
+       ========================================================= */
+    :root {
+      --b900: #0a2a5e;
+      --b800: #103a7d;
+      --b700: #164a9e;
+      --b600: #1d5fc4;
+      --b500: #2f7ae5;
+      --b100: #e6f0ff;
+      --b50: #f4f8ff;
+      --ink: #152238;
+      --ink2: #42536b;
+      --muted2: #6b7c93;
+      --line: #e1e9f4;
+      --line2: #cfdcf0;
+      --bg2: #f1f5fb;
+      --surface: #ffffff;
+      --green: #12946a;
+      --amber: #b7791f;
+      --red: #d64545;
+      --shadow-sm: 0 1px 2px rgba(16, 42, 80, .05), 0 6px 18px rgba(16, 42, 80, .05);
+      --shadow-md: 0 10px 30px rgba(16, 42, 80, .10);
+    }
+    html, body { height: 100%; }
+    body {
+      margin: 0; padding: 0; max-width: none; background: var(--bg2);
+      color: var(--ink); font-size: 14px; line-height: 1.55;
+      font-family: -apple-system, "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    h1, h2, h3 { margin: 0; }
+    code { font-family: Consolas, "Courier New", monospace; }
+    .app { display: flex; min-height: 100vh; }
+
+    /* ---------- 侧边栏 ---------- */
+    .sidebar {
+      width: 228px; flex: 0 0 228px; position: sticky; top: 0; height: 100vh;
+      display: flex; flex-direction: column; color: #eaf2ff;
+      background: linear-gradient(180deg, #0a2a5e 0%, #113a7d 55%, #164a9e 100%);
+      box-shadow: 2px 0 16px rgba(10, 42, 94, .18); z-index: 30;
+    }
+    .brand { display: flex; gap: 11px; align-items: center; padding: 22px 18px 20px; }
+    .brand-mark {
+      width: 38px; height: 38px; border-radius: 11px; flex: 0 0 38px;
+      display: flex; align-items: center; justify-content: center;
+      font-weight: 800; font-size: 19px; color: var(--b800);
+      background: linear-gradient(145deg, #ffffff, #d7e7ff);
+      box-shadow: 0 4px 12px rgba(0, 0, 0, .22);
+    }
+    .brand-text { display: flex; flex-direction: column; line-height: 1.25; min-width: 0; }
+    .brand-text b { font-size: 15.5px; letter-spacing: .3px; white-space: nowrap; }
+    .brand-text span { font-size: 11px; color: #a9c6f2; margin-top: 3px; white-space: nowrap; }
+    .nav { display: flex; flex-direction: column; gap: 4px; padding: 8px 12px; }
+    .nav-item {
+      display: flex; align-items: center; gap: 10px; width: 100%;
+      padding: 10px 12px; border: none; border-radius: 9px; cursor: pointer;
+      background: transparent; color: #c9dcf8; font-size: 13.5px; text-align: left;
+      transition: background .15s, color .15s;
+    }
+    .nav-item:hover { background: rgba(255, 255, 255, .09); color: #fff; }
+    .nav-item.active { background: rgba(255, 255, 255, .16); color: #fff; font-weight: 600; box-shadow: inset 3px 0 0 #7fb2ff; }
+    .ni-ico { width: 18px; text-align: center; font-size: 14px; opacity: .9; }
+    .side-foot { margin-top: auto; padding: 16px 18px 20px; border-top: 1px solid rgba(255, 255, 255, .12); font-size: 11.5px; color: #a9c6f2; }
+    .side-foot code { display: block; margin-top: 6px; padding: 7px 8px; border-radius: 7px; background: rgba(0, 0, 0, .18); color: #dbe9ff; font-size: 10.5px; word-break: break-all; line-height: 1.5; }
+    .sf-row { display: flex; align-items: center; gap: 7px; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: #8fa6c4; display: inline-block; }
+    .dot.running { background: #43d39e; box-shadow: 0 0 0 3px rgba(67, 211, 158, .18); }
+    .dot.paused { background: #f0b429; }
+    .dot.idle { background: #8fa6c4; }
+
+    /* ---------- 主区域 ---------- */
+    .main { flex: 1; min-width: 0; padding: 0 26px 48px; }
+    .topbar {
+      position: sticky; top: 0; z-index: 20;
+      display: flex; align-items: center; justify-content: space-between; gap: 18px;
+      padding: 18px 0 15px; margin-bottom: 4px;
+      background: linear-gradient(180deg, rgba(241, 245, 251, .98) 70%, rgba(241, 245, 251, 0));
+      backdrop-filter: blur(6px);
+    }
+    .tb-title h1 { font-size: 21px; letter-spacing: .2px; color: var(--b900); }
+    .tb-title h1::before { content: ""; display: inline-block; width: 4px; height: 18px; border-radius: 3px; background: linear-gradient(180deg, var(--b500), var(--b700)); margin-right: 9px; vertical-align: -2px; }
+    .tb-title .sub { margin: 3px 0 0 13px; font-size: 12.5px; color: var(--muted2); }
+    .tb-actions { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
+    .status-chip {
+      display: inline-flex; align-items: center; gap: 7px; padding: 6px 12px;
+      border-radius: 999px; font-size: 12.5px; font-weight: 600;
+      background: #eef2f8; color: #5a6c85; border: 1px solid var(--line);
+      white-space: nowrap;
+    }
+    .status-chip::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: #8fa6c4; }
+    .status-chip.running { background: #e7f7f1; color: #0c7a57; border-color: #c4ecdd; }
+    .status-chip.running::before { background: #12b886; box-shadow: 0 0 0 3px rgba(18, 184, 134, .16); }
+    .status-chip.idle { background: #e8f1ff; color: #1d5fc4; border-color: #cfe1fb; }
+    .status-chip.idle::before { background: #2f7ae5; box-shadow: 0 0 0 3px rgba(47, 122, 229, .14); }
+    .status-chip.paused { background: #fdf6e3; color: #8a6413; border-color: #f2e2b6; }
+    .status-chip.paused::before { background: #e0a312; }
+
+    /* ---------- 按钮 ---------- */
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      padding: 8px 15px; border-radius: 9px; border: 1px solid var(--line2);
+      background: #fff; color: var(--ink2); font-size: 13px; font-weight: 500;
+      cursor: pointer; transition: .15s; white-space: nowrap; line-height: 1.2;
+    }
+    .btn:hover:not(:disabled) { border-color: #a9c6f2; color: var(--b700); }
+    .btn:disabled { opacity: .5; cursor: not-allowed; }
+    .btn-primary { background: linear-gradient(180deg, var(--b500), var(--b600)); border-color: var(--b600); color: #fff; box-shadow: 0 4px 12px rgba(29, 95, 196, .22); }
+    .btn-primary:hover:not(:disabled) { color: #fff; background: linear-gradient(180deg, var(--b600), var(--b700)); }
+    .btn-danger { background: #fff; border-color: #f2c2c2; color: #b93c3c; }
+    .btn-danger:hover:not(:disabled) { background: #fff5f5; color: #9f2f2f; border-color: #e8a8a8; }
+    .btn-ghost { background: var(--b50); border-color: #c9ddf9; color: var(--b700); }
+    .btn-sm { padding: 5px 10px; font-size: 12px; border-radius: 7px; }
+    #top_btn_toggle.pause-mode { background: linear-gradient(180deg, #f0b429, #dd9a12); border-color: #dd9a12; }
+    #top_btn_upload { background: #fff; color: var(--b700); border: 1px solid var(--line2); }
+
+    /* ---------- 面板 ---------- */
+    .panel { display: none; }
+    .panel.active { display: block; animation: panelIn .18s ease; }
+    @keyframes panelIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+
+    /* ---------- 卡片 ---------- */
+    .card {
+      background: var(--surface); border: 1px solid var(--line); border-radius: 14px;
+      padding: 18px 20px; margin-bottom: 16px; box-shadow: var(--shadow-sm);
+    }
+    .card h2 { font-size: 14.5px; font-weight: 650; color: var(--ink); margin: 0 0 14px; letter-spacing: .2px; }
+    .card-head h2 { margin: 0; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; margin-bottom: 16px; align-items: stretch; }
+    .grid .card { margin-bottom: 0; }
+    .stat { font-size: 25px; font-weight: 700; color: var(--b900); margin-top: 4px; letter-spacing: .3px; }
+    .muted { color: var(--muted2); font-size: 12.5px; }
+    .hint { font-size: 12px; color: #8a9ab0; margin-top: 10px; line-height: 1.65; }
+    .side-title { font-size: 14px; font-weight: 650; color: var(--ink); margin-bottom: 10px; }
+
+    /* ---------- 进度卡片 ---------- */
+    .progress-card { position: relative; text-align: left; border-top: 3px solid var(--line2); overflow: hidden; }
+    .progress-card .stat-row { justify-content: flex-start; }
+    .progress-card.progress-ccdi { border-top-color: var(--b500); }
+    .progress-card.progress-bit { border-top-color: #6f7ff0; }
+    .progress-card.progress-dzb { border-top-color: #17a2a2; }
+    .pc-title { font-size: 14.5px; font-weight: 650; color: var(--ink); margin: 0 0 8px; display: inline-block; }
+    .progress-card > .tag { float: right; margin-top: 2px; margin-right: 34px; }
+    .pc-num { font-size: 24px; font-weight: 700; color: var(--b900); margin: 8px 0 2px; letter-spacing: .3px; }
+    .pc-msg { font-size: 12.5px; color: var(--muted2); margin-top: 7px; word-break: break-word; }
+    .progress-card.is-error { border-color: #f3c0c0; box-shadow: 0 0 0 3px rgba(214, 69, 69, .07), var(--shadow-sm); background: #fffafa; }
+    .error-actions { margin-top: 10px; display: flex; gap: 8px; }
+    .pc-stop { position: absolute; top: 12px; right: 12px; width: 30px; height: 30px; font-size: 11px; }
+
+    /* ---------- 表单 ---------- */
+    .controls { display: flex; flex-wrap: wrap; gap: 14px; align-items: flex-end; }
+    .controls label { font-size: 12.5px; color: var(--ink2); display: flex; flex-direction: column; gap: 5px; }
+    .controls select, .controls input, .version-controls input[type="search"], .version-controls select {
+      padding: 8px 10px; border: 1px solid var(--line2); border-radius: 8px;
+      font-size: 13px; background: #fff; color: var(--ink); outline: none;
+      transition: border-color .15s, box-shadow .15s;
+    }
+    .controls select:focus, .controls input:focus, .version-controls input[type="search"]:focus {
+      border-color: #9dc0f0; box-shadow: 0 0 0 3px rgba(47, 122, 229, .13);
+    }
+    .controls button { padding: 8px 14px; border: 1px solid var(--line2); border-radius: 8px; cursor: pointer; font-size: 13px; background: #fff; color: var(--ink2); transition: .15s; }
+    .controls button:hover:not(:disabled) { border-color: #a9c6f2; color: var(--b700); }
+    .controls button:disabled { opacity: .5; cursor: not-allowed; }
+    .field-block { display: flex; flex-direction: column; gap: 5px; font-size: 12.5px; color: var(--ink2); }
+    .check-group { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 2px; }
+    #test_scope_tabs, #upload_scope_tabs { align-self: flex-start; width: max-content; max-width: 100%; }
+    .scope-row {
+      display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px; flex: 1 1 100%; align-items: start;
+    }
+    @media (max-width: 1100px) { .scope-row { grid-template-columns: 1fr; } }
+    .backup-controls { align-items: flex-end; }
+    .backup-path { flex: 1 1 520px; min-width: 260px; }
+    .backup-path input { width: 100%; }
+    .backup-msg {
+      margin: 10px 0 8px; padding: 9px 12px; border-radius: 8px;
+      background: #f7faff; border: 1px solid #e6eefb; color: var(--ink2);
+      font-size: 12.5px; white-space: pre-wrap; overflow-wrap: anywhere;
+    }
+    .backup-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    .backup-table th {
+      text-align: left; color: #6b7c93; font-weight: 600; font-size: 11.5px;
+      padding: 8px 10px; background: #f7faff; border-bottom: 1px solid var(--line);
+      position: sticky; top: 0; z-index: 1;
+    }
+    .backup-table td { padding: 8px 10px; border-top: 1px solid #eef3fa; vertical-align: top; }
+    .backup-table tr.running td { background: #f2f7ff; }
+    .backup-table tr.error td { background: #fff7f7; }
+    .backup-table .b-path { font-weight: 600; color: var(--ink); }
+    .backup-table .b-sub { color: var(--muted2); font-size: 11.5px; }
+    .backup-dirs-wrap { max-height: 520px; overflow: auto; border: 1px solid var(--line); border-radius: 10px; margin-top: 12px; }
+    .check {
+      display: inline-flex; align-items: center; gap: 6px; padding: 6px 11px;
+      border: 1px solid var(--line2); border-radius: 8px; background: #fff;
+      font-size: 12.5px; color: var(--ink2); cursor: pointer; user-select: none;
+      flex-direction: row; transition: .15s;
+    }
+    .check:hover { border-color: #a9c6f2; color: var(--b700); }
+    .check input { accent-color: var(--b600); width: 14px; height: 14px; margin: 0; }
+    .check:has(input:checked) { background: #eef5ff; border-color: #b7d2f7; color: var(--b700); }
+    .check:has(input:disabled) { opacity: .55; cursor: default; }
+
+    /* ---------- 分段/标签页 ---------- */
+    .tab-group { display: inline-flex; border: 1px solid var(--line2); border-radius: 9px; overflow: hidden; background: #fff; }
+    .tab-group .tab { padding: 7px 13px; border: none; background: transparent; cursor: pointer; font-size: 12.5px; color: var(--ink2); }
+    .tab-group .tab:hover:not(.active) { background: var(--b50); }
+    .tab-group .tab.active { background: var(--b600); color: #fff; font-weight: 600; }
+    .tabs { display: flex; gap: 6px; border-bottom: 1px solid var(--line); margin: 4px 0 16px; }
+    .tabs .tab { padding: 8px 16px; border: none; border-bottom: 2px solid transparent; background: transparent; color: var(--muted2); cursor: pointer; font-size: 13px; margin-bottom: -1px; }
+    .tabs .tab:hover:not(.active) { color: var(--b700); }
+    .tabs .tab.active { border-bottom-color: var(--b600); color: var(--b700); font-weight: 650; }
+
+    /* ---------- 标签/徽章 ---------- */
+    .tag { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 11.5px; line-height: 1.6; border: 1px solid transparent; }
+    .tag-src-ccdi { background: #e5efff; color: #1b4fa8; }
+    .tag-src-bit { background: #ecebff; color: #4f46a5; }
+    .tag-src-dzb { background: #e2f7f5; color: #0f7c78; }
+    .tag-no { background: #f1f4f9; color: #6b7c93; }
+    .tag-yes { background: #e3f7ee; color: #0c7a57; }
+    .tag-first { background: #fdf3dd; color: #916312; border-color: #f2e0b4; }
+    .tag-daily { background: #eef2f8; color: #52657f; border-color: var(--line); }
+    .tag-cat { background: #e8f1ff; color: #1b4fa8; }
+    .tag-time { background: #f4f7fc; color: #465a75; border-color: var(--line); font-family: Consolas, monospace; font-size: 11px; }
+    .tag-time.next { background: #e8f1ff; color: var(--b700); border-color: #cfe1fb; }
+    .tag-noupdate { background: #e3f7f3; color: #0f7c78; }
+    .tag-failed { background: #fdecec; color: #b93c3c; }
+    .pill { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 11.5px; }
+    .pill.done { background: #e3f7ee; color: #0c7a57; }
+    .pill.running { background: #e7f1ff; color: var(--b700); }
+    .pill.pending { background: #fdf3dd; color: #916312; }
+    .pill.failed { background: #fdecec; color: #b93c3c; }
+    .tag.running, .running { background: #e7f1ff; color: var(--b700); }
+    .tag.idle, .idle { background: #eef2f8; color: #5a6c85; }
+    .tag.error, .error { background: #fdecec; color: #b93c3c; }
+    .badge-latest { background: #e3f7ee; color: #0c7a57; }
+
+    /* ---------- 进度条 ---------- */
+    .bar { height: 7px; background: #eaf0f8; border-radius: 999px; overflow: hidden; margin-top: 9px; }
+    .bar > span { display: block; height: 100%; border-radius: 999px; background: linear-gradient(90deg, #6fa8f5, var(--b600)); transition: width .3s ease; }
+    .bar.indeterminate > span { width: 38%; background: linear-gradient(90deg, #cfe1fb, #6fa8f5); animation: indet 1.3s linear infinite; }
+
+    /* ---------- 通知中心 ---------- */
+    .alerts { margin: 4px 0 16px; }
+    .alert-summary { display: flex; align-items: baseline; gap: 10px; margin-bottom: 8px; }
+    .alert-summary .as-title { font-size: 13px; font-weight: 650; color: var(--ink); }
+    .alert-summary .as-count { font-size: 12px; color: var(--muted2); }
+    .alert-summary .as-error { color: var(--red); }
+    .alert-summary .as-warn { color: var(--amber); }
+    .alert { display: flex; align-items: flex-start; gap: 10px; padding: 11px 14px; border-radius: 10px; margin-bottom: 8px; font-size: 13px; border: 1px solid; }
+    .alert-error { background: #fff6f6; color: #8f2f2f; border-color: #f3cccc; }
+    .alert-warning { background: #fffbef; color: #7d5a12; border-color: #f0dfb2; }
+    .alert-info { background: #f2f7ff; color: #1b4fa8; border-color: #cfe1fb; }
+    .alert-ico { flex: 0 0 22px; width: 22px; height: 22px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 700; color: #fff; margin-top: 1px; }
+    .alert-error .alert-ico { background: #d35b5b; }
+    .alert-warning .alert-ico { background: #d8a12c; }
+    .alert-info .alert-ico { background: var(--b500); }
+    .alert-body { flex: 1; min-width: 0; }
+    .alert-head { display: flex; align-items: baseline; gap: 8px; }
+    .alert-head b { font-size: 12.5px; }
+    .alert-time { font-size: 11px; color: #9aa9bd; }
+    .alert-msg { margin-top: 2px; line-height: 1.6; word-break: break-word; }
+    .alert-close { border: none; background: transparent; cursor: pointer; color: inherit; opacity: .55; font-size: 16px; line-height: 1; padding: 0 2px; }
+    .alert-close:hover { opacity: 1; }
+
+    /* 连接失败横幅 */
+    .banner { display: flex; align-items: center; gap: 12px; padding: 11px 16px; border-radius: 11px; margin: 4px 0 14px; border: 1px solid; font-size: 13px; }
+    .banner-error { background: #fff5f5; border-color: #f3c7c7; color: #8f2f2f; }
+    .banner .bi { width: 22px; height: 22px; border-radius: 50%; background: #d35b5b; color: #fff; display: inline-flex; align-items: center; justify-content: center; font-weight: 700; flex: 0 0 22px; }
+    .banner .btext { flex: 1; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+    .banner .btext span { font-size: 12px; opacity: .9; word-break: break-word; }
+    .inline-error { display: flex; align-items: flex-start; gap: 9px; margin-top: 12px; padding: 10px 13px; border-radius: 9px; background: #fff6f6; border: 1px solid #f3cccc; color: #8f2f2f; font-size: 12.5px; line-height: 1.6; }
+    .inline-error::before { content: "!"; flex: 0 0 18px; width: 18px; height: 18px; border-radius: 50%; background: #d35b5b; color: #fff; display: inline-flex; align-items: center; justify-content: center; font-size: 11px; font-weight: 700; margin-top: 1px; }
+    .inline-note { display: flex; align-items: flex-start; gap: 9px; margin-top: 12px; padding: 10px 13px; border-radius: 9px; background: #f0fbf6; border: 1px solid #c9ecdd; color: #0c6b4e; font-size: 12.5px; line-height: 1.6; }
+    .inline-note::before { content: "✓"; flex: 0 0 18px; width: 18px; height: 18px; border-radius: 50%; background: #12a374; color: #fff; display: inline-flex; align-items: center; justify-content: center; font-size: 10px; font-weight: 700; margin-top: 1px; }
+
+    /* ---------- 浮动提示 ---------- */
+    .toast-wrap { position: fixed; right: 22px; bottom: 22px; z-index: 100; display: flex; flex-direction: column; gap: 9px; max-width: min(420px, calc(100vw - 40px)); }
+    .toast { display: flex; align-items: flex-start; gap: 9px; padding: 11px 13px; border-radius: 11px; background: #16324f; color: #f2f7ff; box-shadow: var(--shadow-md); font-size: 13px; animation: toastIn .18s ease; }
+    .toast-success { background: #0f6b4f; }
+    .toast-error { background: #9d3333; }
+    .toast-warning { background: #7d5a12; }
+    .toast-ico { width: 19px; height: 19px; border-radius: 50%; background: rgba(255, 255, 255, .18); display: inline-flex; align-items: center; justify-content: center; font-size: 11px; font-weight: 700; flex: 0 0 19px; }
+    .toast-text { flex: 1; line-height: 1.5; word-break: break-word; }
+    .toast-close { border: none; background: transparent; color: inherit; opacity: .65; font-size: 16px; cursor: pointer; line-height: 1; }
+    @keyframes toastIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+
+    /* ---------- 表格 ---------- */
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid #edf2f9; vertical-align: top; }
+    th { background: #f7faff; color: #52657f; font-weight: 600; position: sticky; top: 0; z-index: 1; }
+    tbody tr:hover { background: #f8fbff; }
+    .files-table td { word-break: break-word; }
+    .files-table td:first-child, .files-table td:last-child { white-space: nowrap; }
+    .files-controls { display: flex; align-items: center; gap: 8px; font-size: 12.5px; flex-wrap: wrap; }
+    .files-controls button, .version-pager button { padding: 5px 11px; border: 1px solid var(--line2); border-radius: 7px; background: #fff; cursor: pointer; font-size: 12px; color: var(--ink2); }
+    .files-controls button:hover:not(:disabled), .version-pager button:hover:not(:disabled) { border-color: #a9c6f2; color: var(--b700); }
+    .files-controls button:disabled { opacity: .5; cursor: not-allowed; }
+    .files-controls select { padding: 5px 7px; border: 1px solid var(--line2); border-radius: 6px; font-size: 12px; background: #fff; }
+    .pager { display: inline-flex; gap: 4px; align-items: center; }
+    .pager button { min-width: 27px; padding: 3px 6px; font-size: 12px; border: 1px solid var(--line2); border-radius: 6px; background: #fff; color: var(--ink2); cursor: pointer; }
+    .pager button.active { background: var(--b600); border-color: var(--b600); color: #fff; }
+    .pager .gap { color: #9aa9bd; padding: 0 2px; }
+    .th-sort { cursor: pointer; user-select: none; white-space: nowrap; }
+    .th-sort .arrow { font-size: 10px; color: #b6c3d6; margin-left: 4px; }
+    .th-sort.active { color: var(--b700); }
+    .th-sort.active .arrow { color: var(--b700); }
+
+    /* ---------- 版本 ---------- */
+    .version-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 9px; margin: 10px 0; }
+    .version-controls input[type="search"] { flex: 1 1 260px; min-width: 180px; }
+    .version-pager { display: flex; justify-content: center; align-items: center; flex-wrap: wrap; gap: 7px; margin-top: 12px; }
+    .version-pager button.active { background: var(--b600); border-color: var(--b600); color: #fff; }
+    .version-pager input { width: 56px; padding: 5px 7px; border: 1px solid var(--line2); border-radius: 6px; text-align: center; }
+    .version-family { border: 1px solid var(--line); border-radius: 10px; margin-top: 8px; background: #fbfcff; }
+    .version-family > summary { cursor: pointer; padding: 10px 12px; list-style: none; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .version-family > summary::-webkit-details-marker { display: none; }
+    .version-row { display: grid; grid-template-columns: minmax(130px, 160px) minmax(220px, 1.25fr) minmax(180px, 1fr) 112px; gap: 12px; padding: 8px 12px; border-top: 1px solid #eef3fa; align-items: start; font-size: 12px; }
+    .version-row > div { min-width: 0; overflow-wrap: anywhere; }
+    .version-row.latest { background: #f2fbf7; }
+    .version-row.version-head { background: #f7faff; color: #6b7c93; font-weight: 600; font-size: 11px; }
+
+    /* ---------- 知识库 ---------- */
+    .agent-overview { display: grid; grid-template-columns: minmax(290px, .8fr) minmax(480px, 1.5fr); gap: 16px; align-items: stretch; }
+    .agent-libs { display: flex; flex-direction: column; gap: 14px; min-height: 100%; }
+    .agent-libs > .card { flex: 0 0 auto; margin-bottom: 0; }
+    .agent-task-card { display: flex; flex-direction: column; height: 100%; }
+    .agent-dataset-card { text-align: left; min-width: 0; background: linear-gradient(180deg, #fbfdff 0%, #f2f8ff 100%); border-color: #dbe8f8; }
+    .agent-dataset-card .stat-row { justify-content: flex-start; }
+    .agent-dataset-card .lib-title { text-align: left; }
+    .lib-title { font-size: 13.5px; font-weight: 650; margin-bottom: 5px; color: var(--ink); }
+    .lib-id { margin-top: 7px; padding: 6px 8px; text-align: left; white-space: nowrap; font-family: Consolas, monospace; font-size: 10.5px; color: #52657f; background: #f5f8fd; border: 1px solid #e8eff9; border-radius: 6px; overflow: hidden; }
+
+    /* ---------- 内部面板沿用蓝白配色 ---------- */
+    .backfill-mini { border: 1px solid var(--line); border-radius: 10px; padding: 12px; background: #fbfdff; box-shadow: none; }
+    .bf-error { background: #fff6f6; border-color: #f3cccc; color: #8f2f2f; }
+    .year-table th, .cat-table th { background: #f7faff; color: #52657f; }
+    .year-table tr.current td, .cat-table tr.current td { background: #eef5ff; }
+    .year-table tr.current td:first-child, .cat-table tr.current td:first-child { box-shadow: inset 3px 0 0 var(--b500); }
+    .cat-panel > summary::before, .year-panel > summary::before, .cfg-details > summary::before, .version-family > summary::before { color: #94a9c4; }
+    .dialog-box { border-radius: 14px; }
+    .dialog-box h3 { color: #9d3333; }
+
+    /* ---------- 响应式 ---------- */
+    @media (max-width: 1180px) {
+      .agent-overview { grid-template-columns: 1fr; }
+      .ccdi-bottom { flex-direction: column; }
+      .ccdi-side { flex: 0 0 auto; width: 100%; flex-direction: row; }
+      .ccdi-side .card { flex: 1 1 0; }
+    }
+    @media (max-width: 900px) {
+      .app { display: block; }
+      .sidebar { position: static; width: auto; height: auto; flex-direction: column; }
+      .brand { padding: 14px 16px 10px; }
+      .nav { flex-direction: row; overflow-x: auto; padding: 4px 10px 10px; gap: 6px; }
+      .nav-item { width: auto; white-space: nowrap; padding: 8px 14px; }
+      .nav-item.active { box-shadow: none; }
+      .side-foot { display: none; }
+      .main { padding: 0 14px 40px; }
+      .topbar { flex-direction: column; align-items: stretch; gap: 10px; position: static; padding-top: 12px; }
+      .tb-actions { justify-content: flex-start; }
+      .ccdi-side { flex-direction: column; }
+    }
+
+    /* ---------- v3：总览三色来源卡 / 进度节点 / 进度详情 ---------- */
+    .overview-stats {
+      display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 16px;
+    }
+    .ov-stat {
+      flex: 1 1 180px; background: #fff; border: 1px solid var(--line);
+      border-radius: 13px; padding: 13px 18px; box-shadow: var(--shadow-sm);
+      display: flex; flex-direction: column; gap: 2px;
+    }
+    .ov-stat .ov-label { font-size: 12px; color: var(--muted2); letter-spacing: .3px; }
+    .ov-stat .ov-value { font-size: 26px; font-weight: 800; color: var(--b900); line-height: 1.2; }
+    .ov-stat .ov-sub { font-size: 11.5px; color: #8a9ab0; }
+    .source-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .src-card {
+      position: relative; background: #fff; border: 1px solid var(--line);
+      border-radius: 16px; padding: 18px 18px 15px; box-shadow: var(--shadow-sm);
+      overflow: hidden; text-align: left; transition: transform .15s, box-shadow .15s;
+    }
+    .src-card:hover { transform: translateY(-1px); box-shadow: var(--shadow-md); }
+    .src-card::before {
+      content: ""; position: absolute; left: 0; top: 0; right: 0; height: 4px;
+      background: var(--src-accent, var(--b500));
+    }
+    .src-card.src-ccdi { --src-accent: #2f7ae5; --src-soft: #e8f1ff; --dot1: #a9c9ff; --dot2: #5b93f2; --dot3: #1d5fc4; }
+    .src-card.src-bit { --src-accent: #6f7ff0; --src-soft: #edecff; --dot1: #c8c9ff; --dot2: #8b93f4; --dot3: #5a63d8; }
+    .src-card.src-dzb { --src-accent: #17a2a2; --src-soft: #e2f7f5; --dot1: #a9e5e2; --dot2: #4fc3bf; --dot3: #128f8c; }
+    .src-dots { position: absolute; top: 16px; right: 16px; display: flex; gap: 5px; }
+    .src-dots i { width: 9px; height: 9px; border-radius: 50%; display: inline-block; background: var(--dot2); }
+    .src-dots i:nth-child(1) { background: var(--dot1); }
+    .src-dots i:nth-child(2) { background: var(--dot2); }
+    .src-dots i:nth-child(3) { background: var(--dot3); }
+    .src-head { display: flex; align-items: center; gap: 9px; padding-right: 40px; }
+    .src-name { font-size: 17px; font-weight: 750; color: var(--ink); letter-spacing: .2px; }
+    .src-status { margin-left: auto; font-size: 12px; font-weight: 650; padding: 3px 10px; border-radius: 999px; background: #eef2f8; color: #52657f; white-space: nowrap; }
+    .src-status.idle { background: #e8f1ff; color: #1d5fc4; }
+    .src-status.running { background: #e7f7f1; color: #0c7a57; }
+    .src-status.paused { background: #fdf6e3; color: #8a6413; }
+    .src-status.error { background: #fdecec; color: #b93c3c; }
+    .src-count { font-size: 31px; font-weight: 800; color: var(--b900); line-height: 1.15; margin: 10px 0 0; letter-spacing: .5px; }
+    .src-count small { font-size: 13px; font-weight: 600; color: #8a9ab0; margin-left: 3px; }
+    .src-today { font-size: 12.5px; color: var(--muted2); margin-top: 6px; display: flex; align-items: baseline; gap: 6px; }
+    .src-today b { font-size: 15px; color: var(--src-accent); }
+    .src-tasks { margin-top: 12px; display: flex; flex-direction: column; gap: 5px; }
+    .src-task {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 5px 9px; border-radius: 8px; background: #f7faff;
+      border: 1px solid #eef3fa; font-size: 12px;
+    }
+    .src-task .st-label { color: #6b7c93; display: inline-flex; align-items: center; gap: 6px; }
+    .src-task .st-label::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--src-accent); opacity: .75; }
+    .src-task .st-value { font-weight: 600; color: var(--ink2); text-align: right; }
+    .src-task .st-value.is-running { color: #0c7a57; }
+    .src-task .st-value.is-ready { color: #1b4fa8; }
+    .src-task .st-value.is-pending { color: #916312; }
+    .src-task .st-value.is-error { color: #b93c3c; }
+    .src-bar { height: 5px; background: #eaf0f8; border-radius: 999px; overflow: hidden; margin-top: 12px; }
+    .src-bar > span { display: block; height: 100%; border-radius: 999px; background: var(--src-accent); opacity: .85; transition: width .3s ease; }
+
+    /* 进度节点 */
+    .stage-card { padding: 16px 18px 14px; }
+    .stage-nodes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+    .stage-node {
+      display: flex; align-items: center; gap: 11px; padding: 11px 13px;
+      border: 1px solid var(--line); border-radius: 11px; background: #fbfcff;
+      cursor: pointer; transition: .15s; text-align: left;
+    }
+    .stage-node:hover { border-color: #a9c6f2; background: #f6faff; }
+    .stage-node.active { border-color: #9dc0f0; background: #eef5ff; box-shadow: 0 0 0 3px rgba(47, 122, 229, .10); }
+    .stage-dot { width: 30px; height: 30px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; font-size: 13px; font-weight: 700; color: #fff; background: #9aa9bd; flex: 0 0 30px; }
+    .stage-node.running .stage-dot { background: #2f7ae5; box-shadow: 0 0 0 4px rgba(47, 122, 229, .16); }
+    .stage-node.done .stage-dot { background: #12a374; }
+    .stage-node.error .stage-dot { background: #d35b5b; }
+    .stage-node.pending .stage-dot { background: #b6c3d6; }
+    .stage-text { min-width: 0; }
+    .stage-name { display: block; font-size: 13.5px; font-weight: 650; color: var(--ink); }
+    .stage-meta { display: block; font-size: 11.5px; color: var(--muted2); margin-top: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .stage-bar { height: 4px; background: #eaf0f8; border-radius: 999px; overflow: hidden; margin-top: 12px; }
+    .stage-bar > span { display: block; height: 100%; border-radius: 999px; background: linear-gradient(90deg, #6fa8f5, #1d5fc4); transition: width .3s ease; }
+    .stage-detail { display: block; }
+    .stage-detail[hidden] { display: none; }
+    .source-detail-card {
+      background: #fff; border: 1px solid var(--line); border-radius: 16px;
+      padding: 16px 18px; margin-bottom: 16px; box-shadow: var(--shadow-sm);
+    }
+    .source-detail-card .progress-card {
+      border: 0; border-left: 3px solid #dce6f5; border-radius: 0;
+      background: #fff !important; box-shadow: none; padding: 0 0 0 14px; margin-bottom: 12px;
+    }
+    .source-detail-card .progress-card.progress-ccdi { border-left-color: #2f7ae5; }
+    .source-detail-card .progress-card.progress-bit { border-left-color: #6f7ff0; }
+    .source-detail-card .progress-card.progress-dzb { border-left-color: #17a2a2; }
+    .source-detail-card #bit_pages_card,
+    .source-detail-card #dzb_categories_card,
+    .source-detail-card #bit_pages_card,
+    .source-detail-card #dzb_categories_card,
+    .source-detail-card .ccdi-bottom .card {
+      border: 0; box-shadow: none; padding: 0; margin: 0 0 8px; background: transparent;
+    }
+    .source-detail-card .ccdi-bottom .side-card {
+      border: 1px solid #eef3fa; border-radius: 10px; padding: 12px;
+      background: #fbfdff; margin-bottom: 10px;
+    }
+    .source-detail-card > .card { border: none; box-shadow: none; padding: 0; margin: 0; }
+    .source-detail-card .ccdi-bottom { margin-bottom: 0; }
+    .source-detail-card .side-card { border: 1px solid #eef3fa; box-shadow: none; }
+    .sd-head { display: flex; align-items: center; gap: 9px; margin-bottom: 10px; }
+    .sd-name { font-size: 16px; font-weight: 750; color: var(--ink); }
+    .sd-meta { font-size: 12px; color: var(--muted2); margin-left: auto; }
+    .progress-source-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+    .progress-source-grid .source-detail-card { margin-bottom: 0; }
+    .upload-source-card { text-align: left; }
+    .upload-source-card.us-ccdi { border-top: 3px solid #2f7ae5; }
+    .upload-source-card.us-bit { border-top: 3px solid #6f7ff0; }
+    .upload-source-card.us-dzb { border-top: 3px solid #17a2a2; }
+    .upload-source-card .us-num { font-size: 24px; font-weight: 800; color: var(--b900); margin: 6px 0 2px; }
+    .upload-source-card .us-sub { font-size: 12px; color: var(--muted2); }
+    @media (max-width: 1100px) {
+      .progress-source-grid { grid-template-columns: 1fr; }
+    }
+
+    /* 分页/分类进度表 */
+    .page-table { margin-top: 4px; }
+    .page-table .page-no { white-space: nowrap; font-weight: 600; color: var(--ink2); }
+    .page-table .page-status { white-space: nowrap; }
+    .page-table tr.current td { background: #eef5ff; }
+    .page-table tr.current td:first-child { box-shadow: inset 3px 0 0 var(--b500); }
+    .cat-table .cat-main { color: var(--ink); font-weight: 600; }
+    .cat-table .cat-sub { color: var(--ink2); }
+    .cat-table .cat-sub-empty { color: #b6c3d6; }
+
+    @media (max-width: 1080px) {
+      .source-grid { grid-template-columns: 1fr; }
+      .stage-nodes { grid-template-columns: 1fr; }
+    }
+    .backfill-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .backfill-grid.index-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); margin: 4px 0 0; }
+    @media (max-width: 1200px) {
+      .backfill-grid, .backfill-grid.index-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (max-width: 760px) {
+      .backfill-grid, .backfill-grid.index-grid { grid-template-columns: 1fr; }
+    }
   </style>
 </head>
 <body>
-  <h1>纪律法规爬虫监控</h1>
-  <p class="sub">界面自动刷新：运行中 1 秒 / 空闲 5 秒 · 输出目录：<code id="output_dir_display">{{ output_dir }}</code></p>
-
-  <div id="alerts"></div>
-
-  <div class="card">
-    <h2>总控制</h2>
-    <div class="controls">
-      <button id="top_btn_toggle" class="icon-btn" onclick="toggleRun()" title="开始">▶</button>
-      <button id="top_btn_stop" class="icon-btn danger" onclick="stopTop()" title="终止所有任务">■</button>
-      <button id="top_btn_upload" onclick="startUpload()">立即上传</button>
-      <label>保存位置
-        <input id="top_output_dir" type="text" style="width:320px" />
-      </label>
-      <button id="top_btn_output_dir" onclick="setOutputDir('top')">应用保存位置</button>
-      <div class="field-block">
-        <span>爬取方式</span>
-        <div class="tab-group" id="parallel_tabs">
-          <button type="button" class="tab" data-parallel="sequential" onclick="setParallel(false)">顺序</button>
-          <button type="button" class="tab" data-parallel="parallel" onclick="setParallel(true)">并行</button>
-        </div>
-      </div>
-      <div class="field-block">
-        <span>上传方式</span>
-        <div class="tab-group" id="upload_tabs">
-          <button type="button" class="tab" data-upload="manual" onclick="setUpload('manual')">手动上传</button>
-          <button type="button" class="tab" data-upload="auto" onclick="setUpload('auto')">自动上传</button>
-        </div>
-      </div>
-      <span class="muted" id="top_state">—</span>
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-mark">纪</div>
+      <div class="brand-text"><b>纪律法规爬虫</b><span>监控与知识库管理</span></div>
     </div>
-    <div id="top_upload_progress" style="display:none;margin-top:10px">
-      <div class="muted" id="top_upload_text">—</div>
-      <div class="bar" id="top_upload_bar_wrap"><span id="top_upload_bar" style="width:0%"></span></div>
+    <nav class="nav">
+      <button class="nav-item active" data-panel="overview" onclick="showPanel('overview')"><span class="ni-ico">▦</span>总览</button>
+      <button class="nav-item" data-panel="kb" onclick="showPanel('kb')"><span class="ni-ico">▤</span>知识库</button>
+      <button class="nav-item" data-panel="crawl" onclick="showPanel('crawl')"><span class="ni-ico">⇣</span>进度详情</button>
+      <button class="nav-item" data-panel="docs" onclick="showPanel('docs')"><span class="ni-ico">☰</span>文件与版本</button>
+      <button class="nav-item" data-panel="backup" onclick="showPanel('backup')"><span class="ni-ico">⇪</span>备份文件</button>
+    </nav>
+    <div class="side-foot">
+      <div class="sf-row"><span>输出目录</span></div>
+      <code id="output_dir_display">{{ output_dir }}</code>
+      <div class="sf-row" style="margin-top:12px"><span class="dot idle" id="side_dot"></span><span id="side_state">空闲</span></div>
     </div>
-    <div class="hint">「开始」按当前模式启动任务；任务运行中点击「暂停」可挂起，「开始」会从暂停处继续；「终止」会终止所有任务。爬取方式选「并行」时中纪检与校纪检同时爬取（来源为「全部」时生效）。</div>
-  </div>
+  </aside>
 
-  <div class="card">
-    <h2>任务控制</h2>
+  <main class="main">
+    <header class="topbar">
+      <div class="tb-title">
+        <h1 id="page_title">总览</h1>
+        <p class="sub" id="page_sub">运行状态、今日新增与各来源进度</p>
+      </div>
+      <div class="tb-actions">
+        <span class="status-chip idle" id="top_state">空闲</span>
+        <button id="top_btn_toggle" class="btn btn-primary" onclick="toggleRun()" title="开始">▶ <span>开始</span></button>
+        <button id="top_btn_stop" class="btn btn-danger" onclick="stopTop()" title="终止所有任务" disabled>■ <span>终止</span></button>
+        <button id="top_btn_upload" class="btn" onclick="startUpload()">立即上传</button>
+      </div>
+    </header>
+
+    <div id="conn_banner" class="banner banner-error" style="display:none">
+      <span class="bi">!</span>
+      <div class="btext"><b>无法连接后端服务</b><span id="conn_text">正在重试…</span></div>
+      <button class="btn btn-sm" onclick="refresh()">立即重试</button>
+    </div>
+
+    <div id="alerts" class="alerts"></div>
+
+    <section class="panel active" data-panel="overview">
+      <div class="overview-stats" id="overview_stats"></div>
+      <div class="grid source-grid" id="summary"></div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>运行控制</h2>
+          <span class="muted">任务模式、保存位置与并发方式</span>
+        </div>
+        <div class="controls">
+          <div class="field-block">
+            <span>任务模式</span>
+            <div class="tab-group" id="task_mode_tabs">
+              <button type="button" class="tab" data-task="crawl_only" onclick="setTaskMode('crawl_only')">仅爬取</button>
+              <button type="button" class="tab" data-task="upload_only" onclick="setTaskMode('upload_only')">仅上传</button>
+              <button type="button" class="tab" data-task="crawl_upload" onclick="setTaskMode('crawl_upload')">爬取并自动上传</button>
+            </div>
+          </div>
+          <label>保存位置
+            <input id="top_output_dir" type="text" style="width:300px" />
+          </label>
+          <button id="top_btn_output_dir" onclick="setOutputDir('top')">应用保存位置</button>
+          <div class="field-block">
+            <span>爬取方式</span>
+            <div class="tab-group" id="parallel_tabs">
+              <button type="button" class="tab" data-parallel="sequential" onclick="setParallel(false)">顺序</button>
+              <button type="button" class="tab" data-parallel="parallel" onclick="setParallel(true)">并行</button>
+            </div>
+          </div>
+        </div>
+        <div id="top_upload_progress" style="display:none;margin-top:10px">
+          <div class="muted" id="top_upload_text">—</div>
+          <div class="bar" id="top_upload_bar_wrap"><span id="top_upload_bar" style="width:0%"></span></div>
+        </div>
+        <div class="hint">「开始」按上方任务模式执行：仅爬取＝爬完不上传；仅上传＝不爬取，直接上传本地未上传文件（没有版本索引时先建立）；爬取并自动上传＝爬完按上传策略自动上传。任务运行中可暂停/继续，终止会停止所有任务。</div>
+      </div>
+
+<div class="card">
+        <div class="card-head">
+          <h2>任务控制</h2>
+          <span class="muted">运行 / 测试模式与调度时间</span>
+        </div>
     <div class="tabs" id="mode_tabs">
       <button type="button" class="tab" data-mode="run" onclick="setMode('run')">运行模式</button>
       <button type="button" class="tab" data-mode="test" onclick="setMode('test')">测试模式</button>
     </div>
 
     <div class="mode-panel" id="panel_run">
-      <div class="muted">运行模式：全量爬取全部来源（中纪检 + 校纪检）。</div>
+      <div class="muted">运行模式：全量爬取全部来源（中纪检 + 校纪检 + 党办规范）。</div>
       <div class="controls">
         <label>每日爬取时间（留空=不启用）
           <input id="run_crawl_time" type="time" onchange="saveScheduleTimes('run')" />
@@ -502,15 +1052,36 @@ HTML_TEMPLATE = """
     </div>
 
     <div class="mode-panel" id="panel_test" style="display:none">
-      <div class="muted">测试模式：可选择来源，并限制每个来源的爬取条数。</div>
+      <div class="muted">测试模式：可选择全量爬取或只爬取勾选的来源，并限制每个来源的爬取条数。</div>
       <div class="controls">
-        <label>来源
-          <select id="test_source" onchange="saveSettings()">
-            <option value="all">全部</option>
-            <option value="ccdi">中纪检</option>
-            <option value="bit">校纪检</option>
-          </select>
-        </label>
+        <div class="scope-row">
+          <div class="field-block">
+            <span>爬取范围</span>
+            <div class="tab-group" id="test_scope_tabs">
+              <button type="button" class="tab" data-scope="all" onclick="setTestScope('all')">全量爬取（三个来源）</button>
+              <button type="button" class="tab" data-scope="selected" onclick="setTestScope('selected')">只爬选定网页</button>
+            </div>
+            <div class="check-group" id="test_source_checks">
+              <label class="check"><input type="checkbox" value="ccdi" onchange="onTestSourceChange()" /> <span>中纪检</span></label>
+              <label class="check"><input type="checkbox" value="bit" onchange="onTestSourceChange()" /> <span>校纪检</span></label>
+              <label class="check"><input type="checkbox" value="dzb" onchange="onTestSourceChange()" /> <span>党办规范</span></label>
+            </div>
+            <div class="hint" id="test_source_hint">勾选几个来源就只爬取这几个；全量爬取时三个来源都会执行。</div>
+          </div>
+          <div class="field-block">
+            <span>上传范围</span>
+            <div class="tab-group" id="upload_scope_tabs">
+              <button type="button" class="tab" data-uscope="all" onclick="setUploadScope('all')">全量上传（三个来源）</button>
+              <button type="button" class="tab" data-uscope="selected" onclick="setUploadScope('selected')">只上传选定来源</button>
+            </div>
+            <div class="check-group" id="upload_source_checks">
+              <label class="check"><input type="checkbox" value="ccdi" onchange="onUploadSourceChange()" /> <span>中纪检</span></label>
+              <label class="check"><input type="checkbox" value="bit" onchange="onUploadSourceChange()" /> <span>校纪检</span></label>
+              <label class="check"><input type="checkbox" value="dzb" onchange="onUploadSourceChange()" /> <span>党办规范</span></label>
+            </div>
+            <div class="hint" id="upload_source_hint">勾选几个来源就只上传这几个；全量上传时三个来源都会执行。</div>
+          </div>
+        </div>
         <label>测试爬取条数（每个来源）
           <input id="test_count" type="number" min="1" value="5" onchange="saveSettings()" />
         </label>
@@ -518,10 +1089,10 @@ HTML_TEMPLATE = """
           <input id="test_pdf_scale_bit" type="number" min="0.1" max="2" step="0.05" value="0.9" onchange="savePdfScale()" />
         </label>
         <div class="field-block">
-          <span>全量测试</span>
+          <span>测试条数范围</span>
           <div class="tab-group" id="fulltest_tabs">
             <button type="button" class="tab" data-fulltest="off" onclick="setFullTest(false)">按条数</button>
-            <button type="button" class="tab" data-fulltest="on" onclick="setFullTest(true)">全量测试</button>
+            <button type="button" class="tab" data-fulltest="on" onclick="setFullTest(true)">不限条数</button>
           </div>
         </div>
         <div class="field-block">
@@ -560,15 +1131,56 @@ HTML_TEMPLATE = """
       </div>
       <div class="stat-row" id="test_schedule_info"></div>
       <div class="hint" id="test_sched_hint"></div>
-      <div class="hint">间隔到点后按上面的「来源 + 测试爬取条数」执行：来源为「全部」时，中纪检、校纪检各爬该条数。间隔上传会把当前所有未上传的文件推送到知识库；爬取与上传不会同时进行，若到点时任务正忙则顺延到下一个间隔。</div>
+      <div class="hint">间隔到点后按上面的「来源 + 测试爬取条数」执行：来源为「全部」时，中纪检、校纪检、党办规范各爬该条数。间隔上传会把当前所有未上传的文件推送到知识库；爬取与上传不会同时进行，若到点时任务正忙则顺延到下一个间隔。</div>
     </div>
 
-    <div class="hint">选择模式后，用上方「总控制」的开始/暂停/终止来运行。上传选「自动」时看「上传间隔（天）」：填 0 → 每次爬取结束后立即上传全部未上传文件（和首次运行一样）；填 N → 每 N 天到上传时间点统一上传一次。选「手动」时，爬取完成后点「立即上传」。</div>
+    <div class="hint">选择模式后，用页面右上角的「开始 / 暂停 / 终止」运行；实际执行哪种任务由上方「运行控制 → 任务模式」决定。「上传间隔（天）」只影响定时上传检查点：填 0 → 每次爬取结束后立即上传全部未上传文件；填 N → 每 N 天到上传时间点统一上传一次。</div>
     <div class="muted" id="ctl_status">—</div>
-  </div>
+      </div>
+    </section>
 
-  <div class="card">
-    <h2>学科智能体信息</h2>
+    <section class="panel" data-panel="crawl">
+      <div class="card stage-card">
+        <div class="stage-nodes" id="stage_nodes"></div>
+        <div class="stage-bar"><span id="stage_bar"></span></div>
+      </div>
+
+      <div class="stage-detail" data-stage="crawl">
+        <div class="source-detail-card" id="crawl_block_ccdi">
+          <div id="crawl_card_ccdi"></div>
+          <div class="ccdi-bottom">
+            <div id="category_panel" class="ccdi-cat-col"></div>
+            <div class="ccdi-side">
+              <div class="card side-card" id="range_card"></div>
+              <div class="card side-card" id="failed_card"></div>
+            </div>
+          </div>
+        </div>
+        <div class="source-detail-card" id="crawl_block_bit">
+          <div id="crawl_card_bit"></div>
+          <div class="card" id="bit_pages_card"></div>
+        </div>
+        <div class="source-detail-card" id="crawl_block_dzb">
+          <div id="crawl_card_dzb"></div>
+          <div class="card" id="dzb_categories_card"></div>
+        </div>
+      </div>
+
+      <div class="stage-detail" data-stage="index" style="display:none">
+        <div id="index_detail"></div>
+      </div>
+
+      <div class="stage-detail" data-stage="upload" style="display:none">
+        <div id="upload_detail"></div>
+      </div>
+    </section>
+
+    <section class="panel" data-panel="kb">
+      <div class="card">
+        <div class="card-head">
+          <h2>学科智能体信息</h2>
+          <span class="muted">RAGFlow 连接与知识库状态</span>
+        </div>
     <div class="controls">
       <label>地址
         <input id="agent_base_url" type="text" style="width:190px" />
@@ -582,31 +1194,77 @@ HTML_TEMPLATE = """
       <label>校纪检库名称
         <input id="agent_name_bit" type="text" style="width:160px" />
       </label>
-      <button id="agent_save_btn" onclick="saveAgentConfig()">保存配置</button>
-      <button id="agent_refresh_btn" onclick="refreshAgentStatus()">手动刷新</button>
-      <button id="agent_migrate_btn" onclick="openMigrationDialog()" style="background:#b91c1c;color:#fff">迁库</button>
-      <button id="agent_cancel_parsing_btn" onclick="cancelAllParsing()" style="background:#d97706;color:#fff">取消全部解析</button>
+      <label>党办规范库名称
+        <input id="agent_name_dzb" type="text" style="width:190px" />
+      </label>
+      <button id="agent_save_btn" class="btn btn-primary" onclick="saveAgentConfig()">保存配置</button>
+      <button id="agent_refresh_btn" class="btn" onclick="refreshAgentStatus()">手动刷新</button>
+      <button id="agent_migrate_btn" class="btn btn-danger" onclick="openMigrationDialog()">迁库</button>
+      <button id="agent_cancel_parsing_btn" class="btn" onclick="cancelAllParsing()">取消全部解析</button>
     </div>
-    <div id="agent_msg" class="hint" style="display:none;color:#16a34a;margin-top:10px"></div>
-    <div id="agent_error" class="hint" style="display:none;color:#dc2626;margin-top:10px"></div>
+    <div id="agent_msg" class="inline-note" style="display:none"></div>
+    <div id="agent_error" class="inline-error" style="display:none"></div>
     <div class="agent-overview" style="margin-top:14px">
       <div id="agent_datasets" class="agent-libs"></div>
-      <div class="card agent-task-card" id="agent_task_card"></div>
     </div>
-  </div>
-
-  <div class="grid" id="summary"></div>
-    <div class="ccdi-bottom">
-      <div id="category_panel" class="ccdi-cat-col"></div>
-      <div class="ccdi-side">
-        <div class="card side-card" id="range_card"></div>
-        <div class="card side-card" id="failed_card"></div>
       </div>
-    </div>
 
-  <div class="card">
-    <div class="card-head">
-      <h2>历史记录</h2>
+      <div class="card" id="replacement_card">
+        <div class="card-head">
+          <h2>多版本文件替换记录</h2>
+          <span class="muted">新版本上传后，旧版本从知识库删除；本地文件全部保留</span>
+        </div>
+        <div id="replacement_records"></div>
+      </div>
+    </section>
+
+    <section class="panel" data-panel="backup">
+      <div class="card">
+        <div class="card-head">
+          <h2>备份文件迁移</h2>
+          <span class="muted">独立任务：每个三级目录建立知识库，按文件数从少到多上传，解析窗口 30</span>
+        </div>
+        <div class="controls backup-controls">
+          <label class="backup-path">服务器文件夹
+            <input id="backup_root" placeholder="例如 /data/backup 或 D:\备份" />
+          </label>
+          <button class="btn" id="backup_scan_btn" onclick="scanBackup()">扫描目录</button>
+          <button class="btn btn-primary" id="backup_start_btn" onclick="startBackup()">开始迁移</button>
+          <button class="btn" id="backup_stop_btn" onclick="stopBackup()">停止</button>
+        </div>
+        <div class="hint">
+          目录结构：文件夹A / 二级目录 / 三级目录 / 文件。中纪检、校纪检目录复用现有知识库并补登记版本索引；
+          其他三级目录新建“备份-二级-三级”知识库。使用与「知识库」页相同的 RAGFlow 地址和 API Key；
+          该任务独立运行，不影响爬取、上传和索引任务；本页用「开始迁移」启动，顶部「开始」仍属于爬取/上传任务。
+        </div>
+        <div class="backup-msg" id="backup_msg">空闲</div>
+        <div class="stat-row" id="backup_overall"></div>
+        <div class="bar" id="backup_bar"><span></span></div>
+        <div id="backup_dirs"><div class="muted">填写文件夹路径后点「扫描目录」预览三级目录与文件数。</div></div>
+      </div>
+    </section>
+
+    <section class="panel" data-panel="docs">
+      <div class="card">
+        <div class="card-head">
+          <h2>本地文件路径修复</h2>
+          <span class="muted">项目复制到服务器、文件搬家后，把旧地址重新指向服务器上的文件</span>
+        </div>
+        <div class="controls backup-controls">
+          <label class="backup-path">党政规范文件根目录（可选，留空只修复项目内路径）
+            <input id="repair_dzb_root" placeholder="例如 /data/regulations/党办规范" />
+          </label>
+          <button class="btn btn-primary" onclick="repairLocalPaths()">扫描并修复</button>
+        </div>
+        <div class="hint">
+          中纪检/校纪检优先按当前输出目录下的「中纪检」「校纪检」相对路径重定位；仍找不到时按文件名在来源目录里找唯一文件。
+          党办规范默认在当前输出目录的「党办规范」下找，也可在上面填写服务器上的新根目录。
+        </div>
+        <div class="backup-msg" id="repair_result">需要时点「扫描并修复」。</div>
+      </div>
+      <div class="card">
+        <div class="card-head">
+          <h2>历史记录</h2>
       <div class="files-controls">
         <span class="muted">每页
           <select id="files_page_size" onchange="setFilesPageSize(this.value)">
@@ -655,6 +1313,7 @@ HTML_TEMPLATE = """
           <button type="button" class="tab active" data-source="all" onclick="setVersionSource('all')">全部</button>
           <button type="button" class="tab" data-source="ccdi" onclick="setVersionSource('ccdi')">中纪检</button>
           <button type="button" class="tab" data-source="bit" onclick="setVersionSource('bit')">校纪检</button>
+          <button type="button" class="tab" data-source="dzb" onclick="setVersionSource('dzb')">党办规范</button>
         </div>
         <label class="muted">每页
           <select id="version_page_size" onchange="changeVersionPageSize(this.value)">
@@ -676,12 +1335,17 @@ HTML_TEMPLATE = """
         <span id="version_page_info" class="muted">—</span>
       </div>
     </div>
-  </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<div class="toast-wrap" id="toasts"></div>
 
   <div class="dialog-mask" id="migration_dialog" role="dialog" aria-modal="true" aria-labelledby="migration_title">
     <div class="dialog-box">
       <h3 id="migration_title">确认迁移学科智能体知识库？</h3>
-      <p>此操作会删除当前的「中纪检」和「校纪检」知识库，然后创建同名新库，并把本地每个标题族的最新版本重新上传。</p>
+      <p>此操作会删除当前的「中纪检」「校纪检」「党办规范」知识库，然后创建同名新库，并把本地每个标题族的最新版本重新上传。</p>
       <p>迁库前会尽量补录历史发布日期；旧库数据删除后无法通过本程序恢复。任务执行期间不能爬取或上传。</p>
       <div class="dialog-actions">
         <button type="button" onclick="closeMigrationDialog()">取消</button>
@@ -699,14 +1363,93 @@ async function api(url, options) {
 
 function setCtlStatus(text, isError) {
   const el = document.getElementById('ctl_status');
-  el.textContent = text;
-  el.style.color = isError ? '#dc2626' : '#16a34a';
+  if (el) {
+    el.textContent = text;
+    el.style.color = isError ? '#d64545' : '#12946a';
+  }
+  // 操作失败时除了写在任务卡里，再弹一个浮动提示：
+  // 用户可能正在其它面板，看不到「运行控制」里的这行字。
+  if (isError) toast(text, 'error');
+}
+
+// ---------------------------------------------------------------
+// 系统化布局：左侧导航切换面板 + 顶部通知
+// ---------------------------------------------------------------
+const PANEL_META = {
+  overview: ['总览', '运行状态、今日新增与各来源进度'],
+  kb: ['知识库', '学科智能体连接、三个库状态与多版本替换记录'],
+  backup: ['备份文件迁移', '按三级目录建立知识库、上传并解析备份文件'],
+  crawl: ['进度详情', '爬取、索引与上传任务的进度节点与明细'],
+  docs: ['文件与版本', '历史记录与多版本文档'],
+};
+
+function showPanel(name) {
+  const target = PANEL_META[name] ? name : 'overview';
+  document.querySelectorAll('.panel').forEach(p => {
+    p.classList.toggle('active', p.getAttribute('data-panel') === target);
+  });
+  document.querySelectorAll('.nav-item').forEach(btn => {
+    btn.classList.toggle('active', btn.getAttribute('data-panel') === target);
+  });
+  const meta = PANEL_META[target];
+  const title = document.getElementById('page_title');
+  const sub = document.getElementById('page_sub');
+  if (title) title.textContent = meta[0];
+  if (sub) sub.textContent = meta[1];
+  try { localStorage.setItem('dsh_panel', target); } catch (e) {}
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+}
+
+function toast(message, type) {
+  const wrap = document.getElementById('toasts');
+  if (!wrap || !message) return;
+  const level = type || 'info';
+  const icon = level === 'error' ? '✕' : (level === 'success' ? '✓' : (level === 'warning' ? '!' : 'i'));
+  const el = document.createElement('div');
+  el.className = 'toast toast-' + level;
+  el.innerHTML = '<span class="toast-ico">' + icon + '</span>'
+    + '<span class="toast-text">' + esc(message) + '</span>'
+    + '<button class="toast-close" onclick="this.parentNode.remove()">×</button>';
+  wrap.appendChild(el);
+  setTimeout(() => { if (el.parentNode) el.remove(); }, 6000);
+}
+
+function setConnBanner(message) {
+  const el = document.getElementById('conn_banner');
+  if (!el) return;
+  if (!message) {
+    el.style.display = 'none';
+    return;
+  }
+  const text = document.getElementById('conn_text');
+  if (text) text.textContent = message;
+  el.style.display = 'flex';
+}
+
+async function startCrawlSource(source) {
+  const r = await api('/api/crawl', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ source: source }),
+  });
+  if (!r.ok) {
+    toast('启动爬取失败：' + (r.data.error || r.status), 'error');
+    return;
+  }
+  toast((SOURCE_LABELS[source] || '全部来源') + '爬取任务已启动', 'success');
+}
+
+function retrySource(source) {
+  startCrawlSource(source);
 }
 
 let uiMode = 'run';
 let uiUpload = 'manual';
+let uiTaskMode = 'crawl_upload';
+let activeStage = 'crawl';
 let agentFullApiKey = '';
 let agentMaskedApiKey = '';
+let agentConnected = null;  // null=未知；true/false=最近一次知识库连接结果
 let prevUploadRunning = false;
 let prevRunningAny = false;
 let uiRunning = false;
@@ -716,6 +1459,11 @@ let uiStateBusy = false;
 let uiParallel = true;
 let uiFullTest = false;
 let uiTestSched = 'interval';
+let uiTestScope = 'all';
+let uiTestSources = ['ccdi', 'bit', 'dzb'];
+let uiUploadScope = 'all';
+let uiUploadSources = ['ccdi', 'bit', 'dzb'];
+let scopeEditAt = 0;
 let filesPage = 1;
 let filesPageSize = 20;
 let filesSort = 'crawled_at';
@@ -735,14 +1483,14 @@ let versionQuery = '';
 let versionCardOpen = true;
 
 function applyVisual() {
-  const auto = (uiUpload === 'auto');
+  const auto = (uiTaskMode === 'crawl_upload');
   document.getElementById('panel_run').style.display = (uiMode === 'run') ? 'block' : 'none';
   document.getElementById('panel_test').style.display = (uiMode === 'test') ? 'block' : 'none';
   document.querySelectorAll('#mode_tabs .tab').forEach(t => {
     t.classList.toggle('active', t.dataset.mode === uiMode);
   });
-  document.querySelectorAll('#upload_tabs .tab').forEach(t => {
-    t.classList.toggle('active', t.dataset.upload === uiUpload);
+  document.querySelectorAll('#task_mode_tabs .tab').forEach(t => {
+    t.classList.toggle('active', t.dataset.task === uiTaskMode);
   });
   document.querySelectorAll('#parallel_tabs .tab').forEach(t => {
     t.classList.toggle('active', (t.dataset.parallel === 'parallel') === uiParallel);
@@ -753,6 +1501,34 @@ function applyVisual() {
   document.querySelectorAll('#testsched_tabs .tab').forEach(t => {
     t.classList.toggle('active', t.dataset.testsched === uiTestSched);
   });
+  document.querySelectorAll('#test_scope_tabs .tab').forEach(t => {
+    t.classList.toggle('active', t.dataset.scope === uiTestScope);
+  });
+  document.querySelectorAll('#test_source_checks input').forEach(cb => {
+    cb.checked = uiTestScope === 'all' ? true : uiTestSources.includes(cb.value);
+    cb.disabled = uiTestScope === 'all';
+  });
+  const sourceHint = document.getElementById('test_source_hint');
+  if (sourceHint) {
+    sourceHint.textContent = uiTestScope === 'all'
+      ? '全量爬取：中纪检、校纪检、党办规范三个来源都会执行。'
+      : '只爬取勾选的来源：' + selectedTestSources()
+          .map(x => SOURCE_LABELS[x] || x).join('、');
+  }
+  document.querySelectorAll('#upload_scope_tabs .tab').forEach(t => {
+    t.classList.toggle('active', t.dataset.uscope === uiUploadScope);
+  });
+  document.querySelectorAll('#upload_source_checks input').forEach(cb => {
+    cb.checked = uiUploadScope === 'all' ? true : uiUploadSources.includes(cb.value);
+    cb.disabled = uiUploadScope === 'all';
+  });
+  const uploadHint = document.getElementById('upload_source_hint');
+  if (uploadHint) {
+    uploadHint.textContent = uiUploadScope === 'all'
+      ? '全量上传：中纪检、校纪检、党办规范三个来源都会执行。'
+      : '只上传勾选的来源：' + selectedUploadSources()
+          .map(x => SOURCE_LABELS[x] || x).join('、');
+  }
   const isInterval = (uiTestSched !== 'daily');
   const intervalBlock = document.getElementById('test_interval_block');
   if (intervalBlock) intervalBlock.style.display = isInterval ? 'flex' : 'none';
@@ -761,10 +1537,10 @@ function applyVisual() {
   const schedHint = document.getElementById('test_sched_hint');
   if (schedHint) {
     schedHint.textContent = isInterval
-      ? '按上面的间隔自动触发爬取与上传（来源为「全部」时两个来源并行）。'
-      : '按上面的「每日爬取/上传时间」触发：爬取使用测试模式的来源与条数，上传推送全部未上传文件。';
+      ? '按上面的间隔自动触发爬取与上传（爬取/上传分别按各自勾选的来源执行）。'
+      : '按上面的「每日爬取/上传时间」触发：爬取使用测试模式的来源与条数，上传使用上传范围勾选的来源。';
   }
-  document.getElementById('top_btn_upload').style.display = auto ? 'none' : 'inline-block';
+  document.getElementById('top_btn_upload').style.display = auto ? 'none' : 'inline-flex';
 }
 
 // 用户正在编辑的输入框不要被轮询回写覆盖（否则会出现“打字/点击上下键不灵敏”）
@@ -778,9 +1554,24 @@ function setInputValue(id, value) {
 function applySettings(s) {
   uiMode = (s.mode === 'test') ? 'test' : 'run';
   uiUpload = s.upload_mode === 'auto' ? 'auto' : 'manual';
+  uiTaskMode = ['crawl_only', 'upload_only', 'crawl_upload'].includes(s.task_mode)
+    ? s.task_mode
+    : (uiUpload === 'manual' ? 'crawl_only' : 'crawl_upload');
   uiParallel = !!s.parallel;
   uiFullTest = !!s.full_test;
   uiTestSched = (s.test_schedule_mode === 'daily') ? 'daily' : 'interval';
+  // 用户刚改过范围时，别让在途的轮询把本地选择覆盖回去
+  const allowScopeUpdate = (Date.now() - scopeEditAt) > 5000;
+  if (allowScopeUpdate) {
+    uiTestScope = (s.test_scope === 'selected') ? 'selected' : 'all';
+    uiTestSources = Array.isArray(s.test_sources) && s.test_sources.length
+      ? s.test_sources.filter(x => ['ccdi', 'bit', 'dzb'].includes(x))
+      : ['ccdi', 'bit', 'dzb'];
+    uiUploadScope = (s.upload_scope === 'selected') ? 'selected' : 'all';
+    uiUploadSources = Array.isArray(s.upload_sources) && s.upload_sources.length
+      ? s.upload_sources.filter(x => ['ccdi', 'bit', 'dzb'].includes(x))
+      : ['ccdi', 'bit', 'dzb'];
+  }
   setInputValue('test_count', s.test_count);
   setInputValue('test_pdf_scale_bit', s.pdf_scale_bit);
   if (document.getElementById('run_crawl_time')) {
@@ -796,8 +1587,12 @@ function applySettings(s) {
       timeTag('下一次爬取', fmtTime(s.next_daily_crawl_at), 'next')
       + timeTag('下一次上传', nextUploadLabel(s), 'next');
   }
-  if (s.test_source) {
-    document.getElementById('test_source').value = s.test_source;
+  if (allowScopeUpdate && s.test_source) {
+    // 兼容旧后端的单选来源字段；新后端用 test_scope / test_sources
+    if (!s.test_scope && s.test_source !== 'all') {
+      uiTestScope = 'selected';
+      uiTestSources = [s.test_source];
+    }
   }
   applyIntervalDisplay('test_crawl_interval', 'test_crawl_unit', s.crawl_interval_minutes);
   applyIntervalDisplay('test_upload_interval', 'test_upload_unit', s.upload_interval_minutes);
@@ -819,8 +1614,10 @@ function applySettings(s) {
   );
   uiPaused = !!s.paused;
   const toggleBtn = document.getElementById('top_btn_toggle');
-  toggleBtn.textContent = (uiRunning && !uiPaused) ? '⏸' : '▶';
-  toggleBtn.title = uiPaused ? '继续' : (uiRunning ? '暂停' : '开始');
+  const toggleLabel = uiPaused ? '继续' : ((uiRunning && !uiPaused) ? '暂停' : '开始');
+  toggleBtn.innerHTML = ((uiRunning && !uiPaused) ? '⏸' : '▶')
+    + ' <span>' + toggleLabel + '</span>';
+  toggleBtn.title = toggleLabel;
   toggleBtn.classList.toggle('pause-mode', uiRunning && !uiPaused);
   // 状态文件里还有来源显示「运行中」时，停止按钮必须可用，
   // 否则会出现「进度卡片在爬、顶部停止却是灰的」。
@@ -833,18 +1630,30 @@ function applySettings(s) {
   if (migrateBtn) migrateBtn.disabled = busy;
   document.getElementById('top_btn_output_dir').disabled = uiRunning;
   document.getElementById('top_output_dir').disabled = uiRunning;
-  document.getElementById('top_state').textContent =
-    !busy ? '空闲' : (uiRunning ? (uiPaused ? '已暂停' : '运行中') : '运行中（其它进程）');
+  const stateText = !busy
+    ? '空闲'
+    : (uiRunning ? (uiPaused ? '已暂停' : '运行中') : '运行中（其它进程）');
+  const stateEl = document.getElementById('top_state');
+  stateEl.textContent = stateText;
+  stateEl.className = 'status-chip ' + (busy ? (uiPaused ? 'paused' : 'running') : 'idle');
+  const sideState = document.getElementById('side_state');
+  if (sideState) sideState.textContent = stateText;
+  const sideDot = document.getElementById('side_dot');
+  if (sideDot) sideDot.className = 'dot ' + (busy ? (uiPaused ? 'paused' : 'running') : 'idle');
 }
 
 function currentSettings() {
   return {
     mode: uiMode,
     test_count: parseInt(document.getElementById('test_count').value, 10),
-    test_source: document.getElementById('test_source').value,
+    test_scope: uiTestScope,
+    test_sources: selectedTestSources(),
+    upload_scope: uiUploadScope,
+    upload_sources: selectedUploadSources(),
     full_test: uiFullTest,
     test_schedule_mode: uiTestSched,
     upload_mode: uiUpload,
+    task_mode: uiTaskMode,
     parallel: uiParallel,
   };
 }
@@ -874,6 +1683,20 @@ function setUpload(mode) {
   saveSettings();
 }
 
+const TASK_MODE_LABELS = {
+  crawl_only: '仅爬取',
+  upload_only: '仅上传',
+  crawl_upload: '爬取并自动上传',
+};
+
+function setTaskMode(mode) {
+  if (!TASK_MODE_LABELS[mode]) return;
+  uiTaskMode = mode;
+  applyVisual();
+  saveSettings();
+  toast('任务模式已切换为「' + TASK_MODE_LABELS[mode] + '」', 'success');
+}
+
 function setParallel(value) {
   uiParallel = !!value;
   applyVisual();
@@ -888,6 +1711,64 @@ function setFullTest(value) {
 
 function setTestSched(value) {
   uiTestSched = (value === 'daily') ? 'daily' : 'interval';
+  applyVisual();
+  saveSettings();
+}
+
+function selectedTestSources() {
+  if (uiTestScope === 'all') return ['ccdi', 'bit', 'dzb'];
+  return ['ccdi', 'bit', 'dzb'].filter(x => uiTestSources.includes(x));
+}
+
+function setTestScope(scope) {
+  scopeEditAt = Date.now();
+  uiTestScope = scope === 'selected' ? 'selected' : 'all';
+  if (uiTestScope === 'all') uiTestSources = ['ccdi', 'bit', 'dzb'];
+  applyVisual();
+  saveSettings();
+}
+
+function onTestSourceChange() {
+  scopeEditAt = Date.now();
+  const checked = Array.from(
+    document.querySelectorAll('#test_source_checks input:checked')
+  ).map(cb => cb.value);
+  if (!checked.length) {
+    toast('至少保留一个要爬取的来源', 'warning');
+    applyVisual();
+    return;
+  }
+  uiTestScope = 'selected';
+  uiTestSources = checked;
+  applyVisual();
+  saveSettings();
+}
+
+function selectedUploadSources() {
+  if (uiUploadScope === 'all') return ['ccdi', 'bit', 'dzb'];
+  return ['ccdi', 'bit', 'dzb'].filter(x => uiUploadSources.includes(x));
+}
+
+function setUploadScope(scope) {
+  scopeEditAt = Date.now();
+  uiUploadScope = scope === 'selected' ? 'selected' : 'all';
+  if (uiUploadScope === 'all') uiUploadSources = ['ccdi', 'bit', 'dzb'];
+  applyVisual();
+  saveSettings();
+}
+
+function onUploadSourceChange() {
+  scopeEditAt = Date.now();
+  const checked = Array.from(
+    document.querySelectorAll('#upload_source_checks input:checked')
+  ).map(cb => cb.value);
+  if (!checked.length) {
+    toast('至少保留一个要上传的来源', 'warning');
+    applyVisual();
+    return;
+  }
+  uiUploadScope = 'selected';
+  uiUploadSources = checked;
   applyVisual();
   saveSettings();
 }
@@ -1029,8 +1910,11 @@ function failedCardHtml(settings) {
 
 // 时间标签：next 用于“下一次”，默认用于“上一次”
 function timeTag(label, value, variant) {
+  const raw = value || '—';
+  const shown = (typeof raw === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(raw))
+    ? fmtTime(raw) : raw;
   return '<span class="tag tag-time' + (variant ? ' ' + variant : '') + '">'
-    + esc(label) + '：' + esc(value || '—') + '</span>';
+    + esc(label) + '：' + esc(shown) + '</span>';
 }
 
 // 分钟数回填到「数值 + 单位」控件（能被 60 整除时用小时显示）
@@ -1084,23 +1968,46 @@ async function setOutputDir(prefix) {
 }
 
 async function startCrawl() {
-  let source = 'all';
+  const body = { source: 'all' };
+  let targets = ['ccdi', 'bit', 'dzb'];
   if (uiMode === 'test') {
-    source = document.getElementById('test_source').value;
+    targets = selectedTestSources();
+    if (!targets.length) {
+      toast('请至少勾选一个要爬取的来源', 'warning');
+      return;
+    }
+    body.sources = targets;
   }
   const r = await api('/api/crawl', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({ source }),
+    body: JSON.stringify(body),
   });
   if (!r.ok) { setCtlStatus('启动爬取失败：' + (r.data.error || r.status), true); return; }
-  setCtlStatus('爬取任务已启动', false);
+  const taskLabel = TASK_MODE_LABELS[uiTaskMode] || '任务';
+  setCtlStatus(taskLabel + '已启动', false);
+  toast(taskLabel + '已启动'
+    + (uiTaskMode === 'upload_only' ? '（本地未上传文件；缺索引时会先建立）'
+      : '（' + targets.map(x => SOURCE_LABELS[x] || x).join('、') + '）'), 'success');
+  // 立即刷新一次，让顶部状态和进度卡马上显示“运行中”，不用等下一次轮询
+  await refresh();
 }
 
 async function startUpload() {
-  const r = await api('/api/upload', { method: 'POST' });
+  const sources = selectedUploadSources();
+  if (!sources.length) {
+    toast('请至少勾选一个要上传的来源', 'warning');
+    return;
+  }
+  const r = await api('/api/upload', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ sources }),
+  });
   if (!r.ok) { setCtlStatus('启动上传失败：' + (r.data.error || r.status), true); return; }
   setCtlStatus('上传任务已启动', false);
+  toast('上传任务已启动（' + sources.map(x => SOURCE_LABELS[x] || x).join('、') + '）', 'success');
+  await refresh();
 }
 
 async function toggleRun() {
@@ -1108,12 +2015,14 @@ async function toggleRun() {
     const r = await api('/api/resume', { method: 'POST' });
     if (!r.ok) { setCtlStatus('继续失败：' + (r.data.error || r.status), true); return; }
     setCtlStatus(r.data.message || '任务已继续', false);
+    toast(r.data.message || '任务已继续', 'success');
     return;
   }
   if (uiRunning) {
     const r = await api('/api/pause', { method: 'POST' });
     if (!r.ok) { setCtlStatus('暂停失败：' + (r.data.error || r.status), true); return; }
     setCtlStatus(r.data.message || '任务已暂停', false);
+    toast(r.data.message || '任务已暂停', 'warning');
     return;
   }
   await startCrawl();
@@ -1123,6 +2032,7 @@ async function stopTop() {
   const r = await api('/api/stop', { method: 'POST' });
   if (!r.ok) { setCtlStatus('终止失败：' + (r.data.error || r.status), true); return; }
   setCtlStatus(r.data.message || '已终止所有任务', false);
+  toast(r.data.message || '已终止所有任务', 'warning');
 }
 
 async function retryFailed() {
@@ -1174,6 +2084,7 @@ function pageIdChips(ids, cls, unmatchedIds) {
 }
 
 function renderAgentStatus(data) {
+  agentConnected = !!data.ok;
   agentFullApiKey = data.api_key || '';
   agentMaskedApiKey = data.api_key_masked || '';
   setInputValue('agent_base_url', data.base_url || '');
@@ -1181,22 +2092,31 @@ function renderAgentStatus(data) {
   setInputValue('agent_api_key', agentFullApiKey);
   setInputValue('agent_name_ccdi', data.dataset_name_ccdi || '');
   setInputValue('agent_name_bit', data.dataset_name_bit || '');
+  setInputValue('agent_name_dzb', data.dataset_name_dzb || '');
 
   const errEl = document.getElementById('agent_error');
   const dsEl = document.getElementById('agent_datasets');
   renderAgentTaskCard(data.upload_state || {}, data.parse_settings || {});
   if (!data.ok) {
-    errEl.textContent = '连接失败：' + (data.error || '未知错误');
-    errEl.style.display = 'block';
+    errEl.textContent = '知识库连接失败：' + (data.error || '未知错误')
+      + '（本地爬取、索引与文件保存不受影响；连接恢复后会自动加载三个库的状态）';
+    errEl.style.display = 'flex';
+    if (!dsEl.querySelector('.agent-dataset-card')) {
+      dsEl.innerHTML = '<div class="card agent-dataset-card">'
+        + '<div class="lib-title">知识库未连接</div>'
+        + '<div class="muted">配置地址与 API Key 后，这里会显示中纪检 / 校纪检 / 党办规范三个库的文件数、解析进度与库 ID。</div>'
+        + '</div>';
+    }
     renderAgentRetryBoxes(data.upload_state || {});
     return;
   }
   errEl.style.display = 'none';
   dsEl.innerHTML = (data.datasets || []).map(ds => {
-    const source = ds.name === '中纪检' ? 'ccdi' : (ds.name === '校纪检' ? 'bit' : '');
+    const source = ds.source || (ds.name === '中纪检' ? 'ccdi' : (ds.name === '校纪检' ? 'bit' : (ds.name === '党办规范' ? 'dzb' : '')));
+    const libName = ds.dataset_name || ds.name;
     if (!ds.found) {
       return '<div class="card agent-dataset-card"><div class="lib-title">' + esc(ds.name) + '</div>'
-        + '<div class="muted">未找到对应知识库</div>'
+        + '<div class="muted">未找到知识库「' + esc(libName) + '」</div>'
         + (source ? '<div id="agent_retry_' + source + '"></div>' : '')
         + '</div>';
     }
@@ -1205,7 +2125,7 @@ function renderAgentStatus(data) {
     return '<div class="card agent-dataset-card">'
       + '<div class="lib-title">' + esc(ds.name) + '</div>'
       + '<div class="stat">' + ds.total + '</div>'
-      + '<div class="muted">文件总数' + extra + '</div>'
+      + '<div class="muted">' + esc(libName) + ' · 文件总数' + extra + '</div>'
       + '<div class="lib-id">库ID：' + esc(ds.dataset_id) + '</div>'
       + '<div class="stat-row">'
       + '<span class="pill done">已完成 ' + ds.done + '</span>'
@@ -1393,166 +2313,142 @@ function yearProgressPanel(state) {
   return html + '</tbody></table></div></details>';
 }
 
-function renderAgentTaskCard(uploadState, parseSettings) {
-  const el = document.getElementById('agent_task_card');
+function renderUploadDetail(uploadState, parseSettings, summary) {
+  const el = document.getElementById('upload_detail');
   if (!el) return;
   const prog = uploadState.progress || {};
   const queue = uploadState.parse_queue || {};
   const migration = uploadState.migration || {};
+  const retry = queue.retry || [];
+  const active = queue.active || [];
+  const uploadStats = (summary && summary.upload_stats) || {};
+  let total = 0;
+  let uploaded = 0;
+  ['ccdi', 'bit', 'dzb'].forEach(src => {
+    const row = uploadStats[src] || {};
+    total += Number(row.total || 0);
+    uploaded += Number(row.uploaded || 0);
+  });
+  const pct = total > 0 ? Math.min(100, Math.round(100 * uploaded / total)) : 0;
+  const labelMap = {ccdi: '中纪检', bit: '校纪检', dzb: '党办规范'};
+  const sourceCards = ['ccdi', 'bit', 'dzb'].map(src => {
+    const row = uploadStats[src] || {};
+    const up = Number(row.uploaded || 0);
+    const all = Number(row.total || 0);
+    const pending = Number(row.pending || 0);
+    const withDocId = Number(row.with_doc_id || 0);
+    const noDocId = Math.max(0, up - withDocId);
+    const onePct = all > 0 ? Math.min(100, Math.round(100 * up / all)) : 0;
+    return '<div class="source-detail-card upload-source-card us-' + src + '">'
+      + '<div class="sd-head"><span class="sd-name">' + labelMap[src] + '</span>'
+      + '<span class="sd-meta">' + (pending > 0 ? '待传 ' + pending : '全部已上传') + '</span></div>'
+      + '<div class="us-num">' + up + ' / ' + all + '</div>'
+      + '<div class="us-sub">已上传 / 总数</div>'
+      + '<div class="bar"><span style="width:' + onePct + '%"></span></div>'
+      + (pending > 0 ? '<div class="us-sub" style="color:#916312;margin-top:6px">还有 ' + pending + ' 个待上传</div>' : '')
+      + (noDocId > 0 ? '<div class="us-sub" style="color:#916312;margin-top:4px">其中 ' + noDocId + ' 条无知识库文档ID（历史登记）</div>' : '')
+      + '</div>';
+  }).join('');
+  const uploadedLabel = agentConnected === false ? '本地登记已上传' : '已上传';
+  let html = '<div class="card"><div class="card-head"><h2>上传任务</h2>'
+    + '<span class="muted">滚动解析窗口 · 只上传每个标题族的最新版本</span></div>'
+    + '<div class="stat-row"><span class="pill running">' + uploadedLabel + ' ' + uploaded + '</span>'
+    + '<span class="pill pending">待上传 ' + Math.max(0, total - uploaded) + '</span>'
+    + '<span class="pill ' + (retry.length ? 'failed' : 'done') + '">解析异常 ' + retry.length + '</span>'
+    + (queue.wave ? '<span class="pill pending">波次 ' + queue.wave + '</span>' : '') + '</div>'
+    + '<div class="bar"><span style="width:' + pct + '%"></span></div>'
+    + '<div class="pc-msg">' + esc(prog.message || '暂无上传任务') + '</div>'
+    + '<div class="muted" style="margin-top:10px">同时解析上限 '
+    + esc(parseSettings.max_parsing_documents || 30)
+    + ' 个 · 未完成持续等待 · FAIL 最多重试 '
+    + esc(parseSettings.parse_retry_rounds ?? 3) + ' 次</div>';
+  if (migration.status) {
+    const label = {running:'迁库中', uploading:'重建完成 · 正在重传', done:'迁库完成', error:'迁库失败', interrupted:'迁库中断'}[migration.status] || migration.status;
+    const cls = migration.status === 'done' ? 'done' : (migration.status === 'error' ? 'failed' : 'pending');
+    html += '<div class="stat-row"><span class="pill ' + cls + '">' + esc(label) + '</span></div>';
+    if (migration.error) html += '<div class="muted" style="color:#b93c3c">' + esc(migration.error) + '</div>';
+  }
+  html += '</div>';
+  if (agentConnected === false) {
+    html += '<div class="inline-error" style="display:flex">'
+      + '知识库当前未连接：上面和下面的“已上传”来自本地 crawler_state.json 的历史成功记录，'
+      + '不代表现在能从 RAGFlow 查到这些文件；连接恢复后可在「知识库」页刷新核对。'
+      + '</div>';
+  }
+  html += '<div class="progress-source-grid" style="margin-top:14px">' + sourceCards + '</div>';
+  if (el.dataset.sig === html) return;
+  el.dataset.sig = html;
+  el.innerHTML = html;
+  renderAgentRetryBoxes(uploadState);
+}
+
+function renderIndexDetail(uploadState) {
+  const el = document.getElementById('index_detail');
+  if (!el) return;
   const indexStatus = uploadState.version_index || {};
   const indexSources = indexStatus.sources || {};
   const backfillStatus = uploadState.backfill_status || {};
   const dateProgress = uploadState.date_progress || {};
   const maintenanceFlags = uploadState.maintenance_flags || {};
-  const retry = queue.retry || [];
-  const active = queue.active || [];
-  const combinedDateTotal = Number((dateProgress.ccdi || {}).total || 0)
-    + Number((dateProgress.bit || {}).total || 0);
-  const combinedDateDone = Number((dateProgress.ccdi || {}).dated || 0)
-    + Number((dateProgress.bit || {}).dated || 0);
-  const total = combinedDateTotal || prog.total || 0;
-  const current = combinedDateTotal ? combinedDateDone : (prog.current || 0);
-  const pct = total > 0 ? Math.min(100, Math.round(100 * current / total)) : 0;
-  let html = '<div class="lib-title">上传与解析</div>'
-    + '<div class="stat">' + current + (total ? ' / ' + total : '') + '</div>'
-    + '<div class="muted">' + esc(prog.message || '暂无上传任务') + '</div>'
-    + '<div class="bar"><span style="width:' + pct + '%"></span></div>'
-    + '<div class="stat-row">'
-    + '<span class="pill running">解析中 ' + active.length + '</span>'
-    + '<span class="pill failed">解析异常 ' + retry.length + '</span>'
-    + (queue.wave ? '<span class="pill pending">波次 ' + queue.wave + '</span>' : '')
-    + '</div>'
-    + '<div class="muted" style="margin-top:7px">同时解析上限 '
-    + esc(parseSettings.max_parsing_documents || 30)
-    + ' 个 · 未完成持续等待 · FAIL 最多重试 '
-    + esc(parseSettings.parse_retry_rounds ?? 3) + ' 次</div>';
-  const dateCard = (source, title) => {
-    const state = backfillStatus[source] || {};
-    const sourceIndex = indexSources[source] || {};
+  const indexBlock = (source, title) => {
+    const idx = indexSources[source] || {};
     const stats = dateProgress[source] || {};
-    const totalDocs = stats.total || state.total || 0;
-    // 日期数量以 documents 中真实写入日期的数量为准；扫描页数只用于年份表。
-    const currentDocs = Number(stats.dated || 0);
-    const percent = totalDocs > 0 ? Math.min(100, Math.round(100 * currentDocs / totalDocs)) : 0;
-    const status = state.status || (stats.missing ? 'pending' : 'done');
-    const statusLabel = {pending:'待补录', running:'补录中', done:'已完成', error:'补录异常'}[status] || status;
-    const cls = status === 'done' ? 'done' : (status === 'error' ? 'failed' : (status === 'running' ? 'running' : 'pending'));
-    const sourceIndexReady = !!sourceIndex.ready;
-    const sourceFresh = !!maintenanceFlags[source];
-    const matchAudit = state.match_audit || {};
-    const sourceError = sourceIndex.error || (status === 'error' ? state.message : '');
-    const throttleWarning = state.throttle_message
-      ? '<div class="bf-error">限流警告：' + esc(state.throttle_message) + '</div>'
-      : '';
-    const unmatchedWarning = Number(state.unmatched_local_count || 0) > 0
-      ? '<div class="bf-error">本地编号未在网页检索结果中匹配：'
-        + esc(state.unmatched_local_count) + ' 条'
-        + (Array.isArray(state.unmatched_local_ids) && state.unmatched_local_ids.length
-          ? '<details class="page-id-details"><summary>展开本地编号</summary>'
-            + '<div class="bf-msg">' + esc(state.unmatched_local_ids.join('、')) + '</div>'
-            + '</details>'
-          : '')
-        + '</div>'
-      : '';
-    const matchAuditTags = source === 'ccdi' && matchAudit.unique_web_count !== undefined
-      ? '<div class="bf-tags">'
-        + '<span class="tag">网页去重 ' + esc(matchAudit.unique_web_count) + '</span>'
-        + '<span class="tag ' + (Number(matchAudit.repeated_count || 0) ? 'tag-failed' : 'tag-yes') + '">'
-        + '跨年重复 ' + esc(matchAudit.repeated_count || 0) + '</span>'
-        + '<span class="tag ' + (Number(matchAudit.same_year_repeated_count || 0) ? 'tag-failed' : 'tag-yes') + '">'
-        + '同年重复 ' + esc(matchAudit.same_year_repeated_count || 0) + '</span>'
-        + '<span class="tag ' + (Number(matchAudit.unmatched_count || 0) ? 'tag-failed' : 'tag-yes') + '">'
-        + '未匹配 ' + esc(matchAudit.unmatched_count || 0) + '</span>'
-        + '<span class="tag ' + (Number(matchAudit.matched_missing_date_count || 0) ? 'tag-failed' : 'tag-yes') + '">'
-        + '匹配但缺日期 ' + esc(matchAudit.matched_missing_date_count || 0) + '</span>'
-        + '<span class="tag ' + (Number(matchAudit.matched_wrong_year_count || 0) ? 'tag-failed' : 'tag-yes') + '">'
-        + '年份不符 ' + esc(matchAudit.matched_wrong_year_count || 0) + '</span></div>'
-      : '';
+    const bf = backfillStatus[source] || {};
+    const ready = !!idx.ready;
+    const flag = !!maintenanceFlags[source];
     const tags = [];
-    if (source !== 'ccdi') {
-      if (state.page && state.page_count) {
-        tags.push('目录第 ' + esc(state.page) + '/' + esc(state.page_count) + ' 页');
-      }
-      if (state.total_declared) tags.push('目录共 ' + esc(state.total_declared) + ' 条');
+    if (idx.versions !== undefined) tags.push('版本族 ' + esc(idx.versions));
+    if (idx.missing_dates) tags.push('缺日期 ' + esc(idx.missing_dates));
+    const dated = Number(stats.dated || 0);
+    const totalDocs = Number(stats.total || 0);
+    const datePct = totalDocs > 0 ? Math.min(100, Math.round(100 * dated / totalDocs)) : 0;
+    let html = '<div class="source-detail-card" id="index_block_' + source + '">'
+      + '<div class="sd-head"><span class="sd-name">' + esc(title) + '</span>'
+      + '<span class="pill ' + (ready ? 'done' : 'pending') + '">' + (ready ? '已建立' : '待建立') + '</span>'
+      + '<span class="sd-meta">' + (idx.built_at ? '建立于 ' + esc(fmtTime(idx.built_at)) : '尚未建立') + '</span></div>'
+      + '<div class="bar"><span style="width:' + (ready ? 100 : 0) + '%"></span></div>'
+      + '<div class="bf-tags" style="margin-top:8px">'
+      + '<span class="tag ' + (flag ? 'tag-yes' : 'tag-no') + '">时效 ' + (flag ? 'true' : 'false') + '</span>'
+      + tags.map(x => '<span class="tag">' + x + '</span>').join('') + '</div>'
+      + '<div class="bf-msg">' + esc(idx.reason || (ready ? '索引可用于上传' : '日期补齐后自动建立')) + '</div>'
+      + (idx.error ? '<div class="bf-error">报错：' + esc(idx.error) + '</div>' : '');
+    if (source === 'dzb') {
+      html += '<div class="bf-divider"></div>'
+        + '<div class="bf-msg">发布年份直接来自目录接口，无需日期补录（'
+        + esc(totalDocs) + ' 条）。</div>';
+    } else {
+      html += '<div class="bf-divider"></div>'
+        + '<div class="bf-section-title"><span class="tag tag-cat">日期补全</span>'
+        + '<span class="pill ' + (bf.status === 'error' ? 'failed' : 'done') + '">'
+        + esc(bf.message || '已完成') + '</span></div>'
+        + '<div class="bf-num-line"><span class="bf-num">' + dated + ' / ' + totalDocs + '</span>'
+        + '<span class="muted">已有日期 / 总数</span></div>'
+        + '<div class="bar"><span style="width:' + datePct + '%"></span></div>';
+      if (source === 'ccdi') html += yearProgressPanel(backfillStatus.ccdi || {});
     }
-    if (state.updated_at && source !== 'ccdi') tags.push('更新 ' + esc(fmtTime(state.updated_at)));
-    if (Number(stats.filename_dated || 0) > 0) {
-      tags.push('文件名补日期 ' + esc(stats.filename_dated));
-    }
-    const indexTags = [];
-    if (sourceIndex.ready) indexTags.push('索引已就绪');
-    if (sourceIndex.versions !== undefined) {
-      indexTags.push('版本族 ' + esc(sourceIndex.versions));
-    }
-    if (sourceIndex.built_at) indexTags.push('建立于 ' + esc(fmtTime(sourceIndex.built_at)));
-    if (sourceIndex.missing_dates) {
-      indexTags.push('缺日期 ' + esc(sourceIndex.missing_dates));
-    }
-    return '<div class="backfill-mini">'
-      + '<div class="bf-head"><span class="bf-title">' + esc(title) + '</span>'
-      + '<span class="pill ' + cls + '">' + esc(statusLabel) + '</span></div>'
-      + '<div class="bf-section">'
-      + '<div class="bf-section-title"><span class="tag tag-cat">日期补全</span></div>'
-      + '<div class="bf-num-line"><span class="bf-num">' + currentDocs + ' / ' + totalDocs + '</span>'
-      + '<span class="muted">已补 / 总数</span></div>'
-      + '<div class="bar"><span style="width:' + percent + '%"></span></div>'
-      + (tags.length ? '<div class="bf-tags">' + tags.map(x => '<span class="tag">' + x + '</span>').join('') + '</div>' : '')
-      + '<div class="bf-msg">' + esc(state.message || ((stats.missing || 0) + ' 条缺日期'))
-      + (state.updated_at && source === 'ccdi'
-          ? ' · 更新 ' + esc(fmtTime(state.updated_at)) : '') + '</div>'
-      + throttleWarning
-      + unmatchedWarning
-      + matchAuditTags
-      + '</div>'
-      + '<div class="bf-divider"></div>'
-      + '<div class="bf-section">'
-      + '<div class="bf-section-title"><span class="tag tag-retry-pending">索引建立</span>'
-      + '<span class="pill ' + (sourceIndexReady ? 'done' : 'pending') + '">'
-      + (sourceIndexReady ? '已建立' : '待建立') + '</span>'
-      + '<span class="tag ' + (sourceFresh ? 'tag-yes' : 'tag-no') + '">时效 '
-      + (sourceFresh ? 'true' : 'false') + '</span></div>'
-      + '<div class="bar"><span style="width:' + (sourceIndexReady ? 100 : 0) + '%"></span></div>'
-      + '<div class="bf-tags">' + indexTags.map(x => '<span class="tag">' + x + '</span>').join('') + '</div>'
-      + '<div class="bf-msg">' + esc(sourceIndex.reason || (sourceIndexReady ? '索引可用于上传' : '日期补齐后自动建立')) + '</div>'
-      + '</div>'
-      + (sourceError ? '<div class="bf-error">报错：' + esc(sourceError) + '</div>' : '')
-      + '</div>';
+    html += '</div>';
+    return html;
   };
-  html += '<div class="backfill-grid">'
-    + dateCard('ccdi', '中纪检')
-    + dateCard('bit', '校纪检')
-    + '</div>';
-  html += yearProgressPanel(backfillStatus.ccdi || {});
-  if (migration.status) {
-    const label = {running:'迁库中', uploading:'重建完成 · 正在重传', done:'迁库完成', error:'迁库失败', interrupted:'迁库中断'}[migration.status] || migration.status;
-    const cls = migration.status === 'done' ? 'done' : (migration.status === 'error' ? 'failed' : 'pending');
-    html += '<div class="stat-row"><span class="pill ' + cls + '">' + esc(label) + '</span></div>';
-    if (migration.error) html += '<div class="muted" style="color:#b91c1c">' + esc(migration.error) + '</div>';
-  }
-  if (el.dataset.taskSig === html) {
-    renderAgentRetryBoxes(uploadState);
-    return;
-  }
-  el.dataset.taskSig = html;
+  const html = indexBlock('ccdi', '中纪检')
+    + indexBlock('bit', '校纪检')
+    + indexBlock('dzb', '党办规范');
+  if (el.dataset.sig === html) return;
+  el.dataset.sig = html;
   const oldYearTable = el.querySelector('.year-table-wrap');
   const oldYearScrollTop = oldYearTable ? oldYearTable.scrollTop : 0;
-  const oldWindowScrollY = window.scrollY;
   el.innerHTML = html;
-  renderAgentRetryBoxes(uploadState);
-  requestAnimationFrame(() => {
-    const newYearTable = el.querySelector('.year-table-wrap');
-    if (newYearTable && oldYearScrollTop > 0) {
-      newYearTable.scrollTop = oldYearScrollTop;
-    }
-    if (Math.abs(window.scrollY - oldWindowScrollY) > 2) {
-      window.scrollTo(0, oldWindowScrollY);
-    }
-  });
+  const newYearTable = el.querySelector('.year-table-wrap');
+  if (newYearTable && oldYearScrollTop > 0) newYearTable.scrollTop = oldYearScrollTop;
+}
+
+function renderAgentTaskCard(uploadState, parseSettings, summary) {
+  renderUploadDetail(uploadState, parseSettings, summary || {});
+  renderIndexDetail(uploadState);
 }
 
 function renderAgentRetryBoxes(uploadState) {
   const rows = (uploadState.parse_queue || {}).retry || [];
-  for (const source of ['ccdi', 'bit']) {
+  for (const source of ['ccdi', 'bit', 'dzb']) {
     const el = document.getElementById('agent_retry_' + source);
     if (!el) continue;
     const items = rows.filter(x => x.source === source);
@@ -1584,8 +2480,7 @@ async function refreshAgentStatus() {
   errEl.style.display = 'none';
   if (msgEl) {
     msgEl.style.display = 'block';
-    msgEl.style.color = '#888';
-    msgEl.textContent = '刷新中…';
+    msgEl.textContent = '正在刷新知识库状态…';
   }
   try {
     const res = await fetch('/api/agent_status');
@@ -1593,15 +2488,15 @@ async function refreshAgentStatus() {
     renderAgentStatus(data);
     if (msgEl) {
       if (data.ok) {
-        msgEl.style.color = '#16a34a';
         msgEl.textContent = '刷新成功 · ' + new Date().toLocaleTimeString();
       } else {
         msgEl.style.display = 'none';
       }
     }
   } catch (e) {
-    errEl.textContent = '请求失败：' + String(e);
-    errEl.style.display = 'block';
+    agentConnected = false;
+    errEl.textContent = '请求知识库状态失败：' + String(e);
+    errEl.style.display = 'flex';
     if (msgEl) msgEl.style.display = 'none';
   }
 }
@@ -1614,6 +2509,7 @@ async function saveAgentConfig() {
     api_key: apiToSave,
     dataset_name_ccdi: document.getElementById('agent_name_ccdi').value.trim(),
     dataset_name_bit: document.getElementById('agent_name_bit').value.trim(),
+    dataset_name_dzb: document.getElementById('agent_name_dzb').value.trim(),
   };
   const r = await api('/api/agent_config', {
     method: 'POST',
@@ -1698,8 +2594,470 @@ function httpTag(code) {
   return '<span class="tag tag-http ' + cls + '">' + c + '</span> ';
 }
 
+function fmtCount(value) {
+  const n = Number(value || 0);
+  return n.toLocaleString('zh-CN');
+}
+
+function srcTaskRow(label, value, cls) {
+  return '<div class="src-task"><span class="st-label">' + label + '</span>'
+    + '<span class="st-value ' + (cls || '') + '">' + esc(value) + '</span></div>';
+}
+
+function sourceCard(source, title, p, summary, settings, today) {
+  const st = p.status === 'error' ? 'error' : (p.status === 'running' ? 'running' : (p.status === 'paused' ? 'paused' : 'idle'));
+  const statusText = {running: '运行中', idle: '空闲', paused: '已暂停', error: '异常中断'}[st] || '空闲';
+  const total = Number(p.total || 0);
+  const cur = Number(p.current || 0);
+  const pct = total > 0 ? Math.min(100, Math.round(100 * cur / total)) : 0;
+  const up = (summary.upload_stats || {})[source] || {total: 0, uploaded: 0, pending: 0};
+  const idx = ((settings.version_index_status || {}).sources || {})[source] || {};
+  const crawlValue = st === 'error' ? '异常中断'
+    : (total > 0 ? fmtCount(cur) + ' / ' + fmtCount(total) + ' 条' : (p.message || '暂无任务'));
+  const crawlCls = st === 'running' ? 'is-running' : (st === 'error' ? 'is-error' : '');
+  const idxValue = idx.ready ? '已建立' : (settings.index_building ? '建立中' : '待建立');
+  const idxCls = idx.ready ? 'is-ready' : (settings.index_building ? 'is-running' : 'is-pending');
+  const upValue = Number(up.total) > 0
+    ? up.uploaded + ' / ' + up.total
+      + (agentConnected === false ? '（本地记录）' : ' 已上传')
+      + (up.pending ? ' · 待传 ' + up.pending : '')
+    : '暂无文件';
+  const upCls = Number(up.pending) > 0 ? 'is-pending' : 'is-ready';
+  return '<div class="src-card src-' + source + '">'
+    + '<div class="src-dots"><i></i><i></i><i></i></div>'
+    + '<div class="src-head"><span class="src-name">' + esc(title) + '</span>'
+    + '<span class="src-status ' + st + '">' + statusText + '</span></div>'
+    + '<div class="src-count">' + fmtCount(cur) + '<small>/ ' + fmtCount(total || cur) + ' 条</small></div>'
+    + '<div class="src-today">今日新增 <b>' + today + '</b> 条</div>'
+    + '<div class="src-tasks">'
+    + srcTaskRow('爬取', crawlValue, crawlCls)
+    + srcTaskRow('索引', idxValue, idxCls)
+    + srcTaskRow('上传', upValue, upCls)
+    + '</div>'
+    + '<div class="src-bar"><span style="width:' + pct + '%"></span></div>'
+    + '</div>';
+}
+
+function overviewStats(s, settings) {
+  const by = s.today_by_source || {};
+  const firstRun = !!settings.first_run_pending;
+  const nextCrawl = settings.next_daily_crawl_at || '';
+  return '<div class="ov-stat"><span class="ov-label">今日新增</span>'
+    + '<span class="ov-value">' + fmtCount(s.today_new || 0) + '</span>'
+    + '<span class="ov-sub">中纪检 ' + (by.ccdi || 0) + ' · 校纪检 ' + (by.bit || 0) + ' · 党办规范 ' + (by.dzb || 0) + '</span></div>'
+    + '<div class="ov-stat"><span class="ov-label">文档总数</span>'
+    + '<span class="ov-value">' + fmtCount(s.total_docs || 0) + '</span>'
+    + '<span class="ov-sub">中纪检 ' + (s.count_ccdi || 0) + ' · 校纪检 ' + (s.count_bit || 0) + ' · 党办规范 ' + (s.count_dzb || 0) + '</span></div>'
+    + '<div class="ov-stat"><span class="ov-label">执行方式</span>'
+    + '<span class="ov-value" style="font-size:20px">' + (firstRun ? '首次执行' : '日常执行') + '</span>'
+    + '<span class="ov-sub">' + (settings.scheduler_enabled === false ? '定时任务未启用' : '定时任务已启用') + '</span></div>'
+    + '<div class="ov-stat"><span class="ov-label">下一次爬取</span>'
+    + '<span class="ov-value" style="font-size:20px">' + esc(nextCrawl ? fmtTime(nextCrawl) : '未配置') + '</span>'
+    + '<span class="ov-sub">任务模式：' + (TASK_MODE_LABELS[uiTaskMode] || '爬取并自动上传') + '</span></div>';
+}
+
+function stageState(s, settings) {
+  const pr = s.progress || {};
+  const srcs = ['ccdi', 'bit', 'dzb'];
+  const percent = (p) => Number(p && p.percent || 0);
+  const crawlPct = Math.round(srcs.reduce((acc, k) => acc + percent(pr[k]), 0) / srcs.length);
+  const crawlRunning = srcs.some(k => (pr[k] || {}).status === 'running');
+  const crawlError = srcs.some(k => (pr[k] || {}).status === 'error');
+  const crawlStarted = srcs.some(k => (pr[k] || {}).last_crawl_new_count !== undefined || (pr[k] || {}).current);
+  const crawlStatus = crawlRunning ? 'running' : (crawlError ? 'error' : (crawlStarted ? 'done' : 'pending'));
+  const vi = (settings.version_index_status || {}).sources || {};
+  const ready = srcs.filter(k => (vi[k] || {}).ready).length;
+  const idxError = srcs.some(k => !!((vi[k] || {}).error));
+  const idxStatus = settings.index_building ? 'running' : (idxError ? 'error' : (ready === srcs.length ? 'done' : (ready ? 'running' : 'pending')));
+  const idxPct = Math.round(100 * ready / srcs.length);
+  let upTotal = 0;
+  let upDone = 0;
+  srcs.forEach(k => {
+    const row = (s.upload_stats || {})[k] || {};
+    upTotal += Number(row.total || 0);
+    upDone += Number(row.uploaded || 0);
+  });
+  const upPct = upTotal > 0 ? Math.round(100 * upDone / upTotal) : 0;
+  const upRunning = (pr.upload || {}).status === 'running' || !!settings.migration_running;
+  const upError = (pr.upload || {}).status === 'error';
+  const upStatus = upRunning ? 'running' : (upError ? 'error' : (upTotal && upDone >= upTotal ? 'done' : (upDone ? 'running' : 'pending')));
+  return [
+    {key: 'crawl', label: '爬取', pct: crawlPct, status: crawlStatus,
+     meta: (crawlRunning ? '运行中' : (crawlError ? '异常' : (crawlStatus === 'done' ? '已完成' : '待开始'))) + ' · ' + crawlPct + '%'},
+    {key: 'index', label: '索引', pct: idxPct, status: idxStatus,
+     meta: ready + '/' + srcs.length + ' 已建立'},
+    {key: 'upload', label: '上传', pct: upPct, status: upStatus,
+     meta: upDone + ' / ' + upTotal + ' 已上传'},
+  ];
+}
+
+let stageSnapshot = [];
+
+function renderStageNodes(stages) {
+  stageSnapshot = stages;
+  const el = document.getElementById('stage_nodes');
+  if (!el) return;
+  el.innerHTML = stages.map((stage, idx) => {
+    const icon = stage.status === 'done' ? '✓' : (stage.status === 'error' ? '!' : String(idx + 1));
+    return '<button type="button" class="stage-node ' + stage.status
+      + (activeStage === stage.key ? ' active' : '') + '" data-stage="' + stage.key
+      + '" onclick="setStage(this.dataset.stage)">'
+      + '<span class="stage-dot">' + icon + '</span>'
+      + '<span class="stage-text"><span class="stage-name">' + stage.label + '</span>'
+      + '<span class="stage-meta">' + esc(stage.meta) + '</span></span></button>';
+  }).join('');
+  const active = stages.find(x => x.key === activeStage) || stages[0];
+  const bar = document.getElementById('stage_bar');
+  if (bar && active) bar.style.width = active.pct + '%';
+}
+
+function setStage(name) {
+  activeStage = name;
+  document.querySelectorAll('.stage-detail').forEach(el => {
+    el.style.display = (el.getAttribute('data-stage') === name) ? 'block' : 'none';
+  });
+  document.querySelectorAll('.stage-node').forEach(btn => {
+    btn.classList.toggle('active', btn.getAttribute('data-stage') === name);
+  });
+  const active = stageSnapshot.find(x => x.key === name);
+  const bar = document.getElementById('stage_bar');
+  if (bar && active) bar.style.width = active.pct + '%';
+}
+
+function bitPagesPanel(p) {
+  const rows = p.pages || [];
+  if (!rows.length) {
+    return '<div class="card-head"><h2>校纪检 · 分页进度</h2></div>'
+      + '<div class="muted">还没有校纪检分页数据；执行一次校纪检爬取后会按网页页码显示。</div>';
+  }
+  const done = rows.filter(r => r.status === 'done').length;
+  const current = Number(p.current_page || 0);
+  const statusText = {pending: '待爬', running: '爬取中', done: '完成', partial: '部分完成'};
+  let html = '<div class="card-head"><h2>校纪检 · 分页进度</h2>'
+    + '<span class="muted">完成 ' + done + '/' + rows.length + ' 页'
+    + (current ? ' · 当前第 ' + current + ' 页' : '') + '</span></div>'
+    + '<div class="cat-scroll"><table class="cat-table page-table"><thead><tr>'
+    + '<th style="width:14%">页码</th><th style="width:26%">已爬 / 该页总数</th>'
+    + '<th style="width:15%">状态</th><th>重试安排</th></tr></thead><tbody>';
+  rows.forEach(r => {
+    const st = statusText[r.status] ? r.status : 'pending';
+    const pct = r.total ? Math.min(100, Math.round(100 * r.crawled / r.total)) : 0;
+    html += '<tr class="' + (r.page === current ? 'current' : '') + '">'
+      + '<td class="page-no">第 ' + r.page + ' 页</td>'
+      + '<td><span class="num">' + r.crawled + ' / ' + r.total + '</span>'
+      + '<div class="progress-mini"><span style="width:' + pct + '%"></span></div></td>'
+      + '<td class="page-status"><span class="tag tag-cat-' + st + '">' + statusText[st] + '</span></td>'
+      + '<td>' + (r.retry ? '<span class="tag tag-retry">' + r.retry + ' 条待重试</span>' : '<span class="muted">—</span>') + '</td></tr>';
+  });
+  html += '</tbody></table></div>';
+  return html;
+}
+
+function dzbCategoriesPanel(p) {
+  const rows = p.categories || [];
+  if (!rows.length) {
+    return '<div class="card-head"><h2>党办规范 · 文件种类进度</h2></div>'
+      + '<div class="muted">还没有党办规范分类数据；执行一次党办规范爬取后显示。</div>';
+  }
+  const done = rows.filter(r => r.status === 'done').length;
+  const current = p.current_category || '';
+  const statusText = {pending: '待爬', running: '爬取中', done: '完成', partial: '部分完成'};
+  let html = '<div class="card-head"><h2>党办规范 · 文件种类进度</h2>'
+    + '<span class="muted">完成 ' + done + '/' + rows.length + ' 类'
+    + (current ? ' · 当前：' + esc(current) : '') + '</span></div>'
+    + '<div class="cat-scroll"><table class="cat-table"><thead><tr>'
+    + '<th style="width:26%">文件种类</th><th style="width:26%">已爬 / 共</th>'
+    + '<th style="width:16%">状态</th><th>重试安排</th></tr></thead><tbody>';
+  rows.forEach(r => {
+    const st = statusText[r.status] ? r.status : 'pending';
+    const pct = r.total ? Math.min(100, Math.round(100 * r.crawled / r.total)) : 0;
+    html += '<tr class="' + (r.name === current ? 'current' : '') + '">'
+      + '<td class="cat-main">' + esc(r.name) + '</td>'
+      + '<td><span class="num">' + r.crawled + ' / ' + r.total + '</span>'
+      + '<div class="progress-mini"><span style="width:' + pct + '%"></span></div></td>'
+      + '<td><span class="tag tag-cat-' + st + '">' + statusText[st] + '</span></td>'
+      + '<td>' + (r.retry ? '<span class="tag tag-retry">' + r.retry + ' 条待重试</span>' : '<span class="muted">—</span>') + '</td></tr>';
+  });
+  html += '</tbody></table></div>';
+  return html;
+}
+
+function renderOverview(s, settings, firstRun, schedulerOff, ccdiExtra) {
+  const statsEl = document.getElementById('overview_stats');
+  if (statsEl) statsEl.innerHTML = overviewStats(s, settings);
+  const srcs = [['ccdi', '中纪检'], ['bit', '校纪检'], ['dzb', '党办规范']];
+  const grid = document.getElementById('summary');
+  if (grid) {
+    grid.innerHTML = srcs.map(([key, title]) =>
+      sourceCard(key, title, s.progress[key] || {}, s, settings, (s.today_by_source || {})[key] || 0)
+    ).join('');
+  }
+  const ccdiCard = document.getElementById('crawl_card_ccdi');
+  if (ccdiCard) {
+    ccdiCard.innerHTML = progressCard('中纪检', s.progress.ccdi, s.last_crawl_time.ccdi, s.last_upload_time.ccdi, ccdiExtra);
+  }
+  const bitCard = document.getElementById('crawl_card_bit');
+  if (bitCard) {
+    bitCard.innerHTML = progressCard('校纪检', s.progress.bit, s.last_crawl_time.bit, s.last_upload_time.bit);
+  }
+  const dzbCard = document.getElementById('crawl_card_dzb');
+  if (dzbCard) {
+    dzbCard.innerHTML = progressCard('党办规范', s.progress.dzb, s.last_crawl_time.dzb, s.last_upload_time.dzb);
+  }
+  const bitPanel = document.getElementById('bit_pages_card');
+  if (bitPanel) bitPanel.innerHTML = bitPagesPanel(s.progress.bit || {});
+  const dzbPanel = document.getElementById('dzb_categories_card');
+  if (dzbPanel) dzbPanel.innerHTML = dzbCategoriesPanel(s.progress.dzb || {});
+  renderStageNodes(stageState(s, settings));
+}
+
+let replacementOpenKeys = new Set();
+let replacementInitialized = false;
+
+function rememberReplacementOpen(node) {
+  if (!node || !node.dataset || !node.dataset.fkey) return;
+  if (node.open) replacementOpenKeys.add(node.dataset.fkey);
+  else replacementOpenKeys.delete(node.dataset.fkey);
+}
+
+const BACKUP_STATUS_LABELS = {
+  pending: '待迁移', running: '准备中', uploading: '上传中',
+  parsing: '解析中', done: '完成', error: '失败', stopped: '已停止',
+};
+let backupRunningState = false;
+
+function backupRootValue() {
+  const el = document.getElementById('backup_root');
+  return el ? el.value.trim() : '';
+}
+
+function setBackupMessage(text, isError) {
+  const el = document.getElementById('backup_msg');
+  if (!el) return;
+  el.textContent = text || '—';
+  el.style.color = isError ? '#b93c3c' : '';
+  el.style.background = isError ? '#fff7f7' : '';
+  el.style.borderColor = isError ? '#f0cccc' : '';
+}
+
+function backupDirRows(dirs) {
+  if (!dirs || !dirs.length) {
+    return '<div class="muted">还没有扫描结果。</div>';
+  }
+  return '<div class="backup-dirs-wrap"><table class="backup-table"><thead><tr>'
+    + '<th style="width:24%">目录</th><th style="width:20%">知识库</th>'
+    + '<th style="width:8%">来源</th><th style="width:7%">文件</th>'
+    + '<th style="width:13%">上传 / 跳过</th><th style="width:7%">解析</th>'
+    + '<th style="width:6%">失败</th><th>状态</th></tr></thead><tbody>'
+    + dirs.map(item => {
+      const status = item.status || 'pending';
+      const label = BACKUP_STATUS_LABELS[status] || status;
+      const source = item.source ? (SOURCE_LABELS[item.source] || item.source) : '新建库';
+      return '<tr class="' + (status === 'running' || status === 'uploading' || status === 'parsing' ? 'running' : (status === 'error' ? 'error' : '')) + '">'
+        + '<td><div class="b-path">' + esc(item.rel_path) + '</div>'
+        + '<div class="b-sub">' + esc(item.second || '') + '</div></td>'
+        + '<td>' + esc(item.dataset_name || '—') + '</td>'
+        + '<td>' + esc(source) + '</td>'
+        + '<td>' + esc(item.total || 0) + '</td>'
+        + '<td>' + esc(item.uploaded || 0) + ' / ' + esc(item.skipped || 0) + '</td>'
+        + '<td>' + esc(item.parsed || 0) + '</td>'
+        + '<td>' + esc(item.failed || 0) + '</td>'
+        + '<td><span class="tag ' + (status === 'done' ? 'tag-yes' : (status === 'error' ? 'tag-no' : 'tag-time')) + '">'
+        + esc(label) + '</span>'
+        + (item.message ? '<div class="b-sub">' + esc(item.message) + '</div>' : '')
+        + '</td></tr>';
+    }).join('')
+    + '</tbody></table></div>';
+}
+
+function renderBackup(status) {
+  if (!status) return;
+  backupRunningState = !!status.running;
+  const running = !!status.running;
+  const scanBtn = document.getElementById('backup_scan_btn');
+  const startBtn = document.getElementById('backup_start_btn');
+  const stopBtn = document.getElementById('backup_stop_btn');
+  if (scanBtn) scanBtn.disabled = running;
+  if (startBtn) startBtn.disabled = running;
+  if (stopBtn) stopBtn.disabled = !running;
+
+  const totalDirs = Number(status.total_dirs || 0);
+  const doneDirs = Number(status.done_dirs || 0);
+  const pct = totalDirs > 0 ? Math.min(100, Math.round(100 * doneDirs / totalDirs)) : 0;
+  const overall = document.getElementById('backup_overall');
+  if (overall) {
+    overall.innerHTML = '<span class="pill ' + (running ? 'running' : (status.error ? 'failed' : 'done')) + '">'
+      + (running ? '备份迁移中' : (status.error ? '异常' : '空闲')) + '</span>'
+      + '<span class="pill pending">目录 ' + doneDirs + ' / ' + totalDirs + '</span>'
+      + '<span class="pill pending">文件 ' + esc(status.total_files || 0) + '</span>'
+      + '<span class="pill running">已上传 ' + esc(status.uploaded || 0) + '</span>'
+      + '<span class="pill pending">跳过 ' + esc(status.skipped || 0) + '</span>'
+      + '<span class="pill done">解析完成 ' + esc(status.parsed || 0) + '</span>'
+      + '<span class="pill ' + (Number(status.active_parsing || 0) > 0 ? 'pending' : 'done') + '">解析中 '
+      + esc(status.active_parsing || 0) + ' / ' + esc(status.max_parsing || 30) + '</span>'
+      + '<span class="pill ' + (Number(status.failed || 0) > 0 ? 'failed' : 'done') + '">失败 '
+      + esc(status.failed || 0) + '</span>';
+  }
+  const bar = document.querySelector('#backup_bar > span');
+  if (bar) bar.style.width = pct + '%';
+  if (status.message) setBackupMessage(status.message, !!status.error);
+
+  const el = document.getElementById('backup_dirs');
+  if (el) {
+    const dirs = status.dirs || [];
+    const sig = JSON.stringify(dirs);
+    if (el.dataset.sig !== sig) {
+      el.dataset.sig = sig;
+      const oldWrap = el.querySelector('.backup-dirs-wrap');
+      const scrollTop = oldWrap ? oldWrap.scrollTop : 0;
+      el.innerHTML = backupDirRows(dirs);
+      const newWrap = el.querySelector('.backup-dirs-wrap');
+      if (newWrap && scrollTop) newWrap.scrollTop = scrollTop;
+    }
+  }
+}
+
+async function scanBackup() {
+  const root = backupRootValue();
+  if (!root) {
+    setBackupMessage('请先填写服务器上的文件夹路径', true);
+    return;
+  }
+  try { localStorage.setItem('backup_root', root); } catch (e) { /* ignore */ }
+  setBackupMessage('正在扫描目录…', false);
+  const r = await api('/api/backup/scan', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ root }),
+  });
+  if (!r.ok) {
+    setBackupMessage('扫描失败：' + (r.data.error || r.status), true);
+    return;
+  }
+  renderBackup({
+    running: false, error: '', root: r.data.root,
+    total_dirs: r.data.total_dirs, done_dirs: 0,
+    total_files: r.data.total_files,
+    uploaded: 0, skipped: 0, parsed: 0, failed: 0, active_parsing: 0,
+    max_parsing: 30, dirs: r.data.dirs,
+    message: '扫描完成：' + r.data.total_dirs + ' 个三级目录、' + r.data.total_files + ' 个文件，按文件数从少到多排列',
+  });
+}
+
+async function startBackup() {
+  const root = backupRootValue();
+  if (!root) {
+    setBackupMessage('请先填写服务器上的文件夹路径', true);
+    return;
+  }
+  try { localStorage.setItem('backup_root', root); } catch (e) { /* ignore */ }
+  setBackupMessage('正在启动备份迁移…', false);
+  const r = await api('/api/backup/start', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ root }),
+  });
+  if (!r.ok) {
+    setBackupMessage('启动失败：' + (r.data.error || r.status), true);
+    return;
+  }
+  renderBackup(r.data);
+  toast('备份迁移已启动（独立任务）', 'success');
+  await refresh();
+}
+
+async function stopBackup() {
+  const r = await api('/api/backup/stop', { method: 'POST' });
+  if (!r.ok) {
+    setBackupMessage('停止失败：' + (r.data.error || r.status), true);
+    return;
+  }
+  renderBackup(r.data);
+  toast('已请求停止备份迁移', 'info');
+  await refresh();
+}
+
+async function repairLocalPaths() {
+  const el = document.getElementById('repair_result');
+  const dzbRoot = (document.getElementById('repair_dzb_root')?.value || '').trim();
+  if (el) el.textContent = '正在扫描并修复本地路径…';
+  const r = await api('/api/repair_paths', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ dzb_root: dzbRoot }),
+  });
+  if (!r.ok) {
+    if (el) el.textContent = '修复失败：' + (r.data.error || r.status);
+    return;
+  }
+  const bySource = r.data.by_source || {};
+  const parts = Object.keys(bySource)
+    .filter(k => Number(bySource[k]) > 0)
+    .map(k => (SOURCE_LABELS[k] || k) + ' ' + bySource[k]);
+  const message = '修复 ' + (r.data.repaired || 0) + ' 个文件'
+    + (parts.length ? '（' + parts.join('、') + '）' : '')
+    + (r.data.unresolved_count ? '；仍有 ' + r.data.unresolved_count + ' 个未定位' : '');
+  if (el) el.textContent = message;
+  toast(message, r.data.unresolved_count ? 'warning' : 'success');
+  await refreshAgentStatus();
+  await loadFiles();
+  await refresh();
+}
+
+function renderReplacementRecords(families) {
+  const el = document.getElementById('replacement_records');
+  if (!el) return;
+  const list = (families || []).filter(f => (f.versions || []).length > 1);
+  if (!list.length) {
+    el.dataset.sig = '';
+    el.innerHTML = '<div class="muted">暂无多版本替换记录。同一标题出现新版本并上传后，这里会显示新版本和已被替换的旧版本。</div>';
+    return;
+  }
+  if (!replacementInitialized) {
+    const firstKey = String(list[0].version_family_key || list[0].title || '');
+    if (firstKey) replacementOpenKeys.add(firstKey);
+    replacementInitialized = true;
+  }
+  const signature = list.map(f => {
+    const key = String(f.version_family_key || f.title || '');
+    const versions = (f.versions || []).map(v => [
+      v.version_id, v.title || '', v.publish_date || '',
+      v.superseded_deleted_at || '', v.is_latest ? 1 : 0,
+    ].join('~')).join(',');
+    return key + ':' + (f.title || '') + ':' + versions;
+  }).join(';');
+  if (el.dataset.sig === signature) return;
+  el.dataset.sig = signature;
+  el.innerHTML = list.map(family => {
+    const versions = family.versions || [];
+    const fkey = String(family.version_family_key || family.title || '');
+    const rows = versions.map(v => {
+      const deleted = v.superseded_deleted_at
+        ? ' <span class="tag tag-no">已从库删除</span>' : '';
+      return '<div class="version-row' + (v.is_latest ? ' latest' : '') + '">'
+        + '<div><span class="tag tag-time">' + esc(v.link_suffix || '—') + '</span></div>'
+        + '<div>' + esc(displayTitle(v.title || family.title)) + deleted + '</div>'
+        + '<div title="' + esc(v.location || '') + '">'
+        + esc(v.location ? shortUrl(v.location) : '—') + '</div>'
+        + '<div>' + esc(v.publish_date || '日期未知')
+        + (v.is_latest ? ' <span class="tag badge-latest">最新</span>' : '')
+        + '</div></div>';
+    }).join('');
+    return '<details class="version-family" data-fkey="' + esc(fkey) + '"'
+      + (replacementOpenKeys.has(fkey) ? ' open' : '')
+      + ' ontoggle="rememberReplacementOpen(this)">'
+      + '<summary><b>' + esc(displayTitle(family.title || '')) + '</b>'
+      + sourceTag(family.source)
+      + '<span class="muted">共 ' + versions.length + ' 个版本</span></summary>'
+      + '<div class="version-row version-head"><div>链接后缀</div><div>标题</div>'
+      + '<div>位置</div><div>发布日期</div></div>'
+      + rows + '</details>';
+  }).join('');
+}
+
 function progressCard(title, p, lastCrawl, lastUpload, extra) {
-  const variant = title === '中纪检' ? ' progress-ccdi' : (title === '校纪检' ? ' progress-bit' : '');
+  const sourceKey = title === '中纪检' ? 'ccdi' : (title === '校纪检' ? 'bit' : (title === '党办规范' ? 'dzb' : 'all'));
+  const variant = title === '中纪检' ? ' progress-ccdi' : (title === '校纪检' ? ' progress-bit' : (title === '党办规范' ? ' progress-dzb' : ''));
   const running = p.status === 'running';
   const total = p.total || 0;
   const hasTotal = total > 0;
@@ -1715,6 +3073,12 @@ function progressCard(title, p, lastCrawl, lastUpload, extra) {
     ? '<button class="icon-btn danger pc-stop" onclick="stopSource()" title="终止本任务">■</button>'
     : '';
   const note = p.note ? '<div class="note">' + esc(p.note) + '</div>' : '';
+  const errorAction = p.status === 'error' && uiTaskMode !== 'upload_only'
+    ? '<div class="error-actions">'
+      + '<button class="btn btn-sm btn-primary" data-src="' + sourceKey + '"'
+      + ' onclick="retrySource(this.dataset.src)">重试该来源</button>'
+      + '</div>'
+    : '';
   // 本轮活动量：即使序号暂时不动（比如在扫描已爬过的分类），也能看出程序在推进
   const scanned = p.scanned || 0;
   const loaded = p.loaded || 0;
@@ -1746,6 +3110,7 @@ function progressCard(title, p, lastCrawl, lastUpload, extra) {
     + activity
     + visit
     + note
+    + errorAction
     + (extra || '')
     + '<div class="stat-row" style="margin-top:10px">'
     + timeTag('上次爬取', lastCrawl)
@@ -1779,9 +3144,26 @@ function categoryPanel(s) {
     + (skipped ? ' · 跳过 ' + skipped : '')
     + '</span></summary>'
     + '<div class="cat-scroll"><table class="cat-table"><thead><tr>'
-    + '<th style="width:30%">子分类</th><th style="width:22%">已爬 / 共</th>'
-    + '<th style="width:16%">状态</th><th>重试安排</th></tr></thead><tbody>';
+    + '<th style="width:19%">一级分类</th><th style="width:23%">二级分类</th>'
+    + '<th style="width:20%">已爬 / 共</th><th style="width:14%">状态</th><th>重试安排</th></tr></thead><tbody>';
+  const mainSpans = rows.map(() => 0);
+  // 同一一级分类的行必须连续才能用 rowspan 合并；把「其他」等行并回各自主分类下方
+  const displayRows = [];
+  const seenMain = new Set();
   rows.forEach(r => {
+    if (seenMain.has(r.main)) return;
+    seenMain.add(r.main);
+    rows.filter(x => x.main === r.main).forEach(x => displayRows.push(x));
+  });
+  let groupStart = 0;
+  for (let i = 1; i < displayRows.length; i += 1) {
+    if (displayRows[i].main !== displayRows[groupStart].main) {
+      mainSpans[groupStart] = i - groupStart;
+      groupStart = i;
+    }
+  }
+  mainSpans[groupStart] = displayRows.length - groupStart;
+  displayRows.forEach((r, idx) => {
     const st = statusText[r.status] ? r.status : 'pending';
     const total = (r.total == null || r.total === '') ? '—' : (r.total_estimated ? '~' + r.total : r.total);
     const reason = reasons[r.reason] || r.reason || '';
@@ -1791,21 +3173,19 @@ function categoryPanel(s) {
       if (retryAt) {
         retry = '<span class="tag tag-retry">已安排重试 · ' + esc(retryAt) + '</span>';
       } else if (s.progress.ccdi && s.progress.ccdi.status === 'running') {
-        // 定时重试要等本轮爬取结束后才安排，这里如实说明，避免误以为不会重试
         retry = '<span class="tag tag-retry-pending">爬取结束后安排重试</span>';
       } else {
         retry = '<span class="tag tag-no-retry">未安排重试</span>';
       }
     }
-    const pct = (r.total && r.total > 0) ? Math.min(100, Math.round(100 * r.crawled / r.total)) : 0;
     html += '<tr class="' + (r.name === current ? 'current' : '') + '">'
-      + '<td title="' + esc(r.name) + '">' + esc(r.name) + '</td>'
-      + '<td class="num">' + r.crawled + ' / ' + total
-      + (r.status === 'running' ? '<div class="progress-mini"><span style="width:' + pct + '%"></span></div>' : '')
-      + '</td>'
-      + '<td><span class="tag tag-cat-' + st + '"'
-      + (r.derived ? ' title="此前已完成（本轮没有重新扫描）"' : '') + '>'
-      + esc(statusLabel) + '</span></td>'
+      + (mainSpans[idx]
+        ? '<td rowspan="' + mainSpans[idx] + '" class="cat-main">' + esc(r.main || '—') + '</td>'
+        : '')
+      + '<td class="cat-sub' + (r.sub ? '' : ' cat-sub-empty') + '">' + esc(r.sub || '—') + '</td>'
+      + '<td><span class="num">' + esc(r.crawled) + ' / ' + esc(total) + '</span>'
+      + '<div class="progress-mini"><span style="width:' + (r.total ? Math.min(100, Math.round(100 * r.crawled / r.total)) : 0) + '%"></span></div></td>'
+      + '<td><span class="tag tag-cat-' + st + '">' + esc(statusLabel) + '</span></td>'
       + '<td>' + retry + '</td></tr>';
   });
   html += '</tbody></table></div></details></div>';
@@ -1860,18 +3240,41 @@ function renderUploadProgress(p, running, uploadSig) {
 
 function renderAlerts(alerts) {
   const el = document.getElementById('alerts');
+  if (!el) return;
   if (!alerts || alerts.length === 0) {
     el.innerHTML = '';
     return;
   }
-  el.innerHTML = alerts.map(a => {
-    const cls = a.level === 'error' ? 'alert alert-error'
-      : (a.level === 'info' ? 'alert alert-info' : 'alert alert-warning');
-    return '<div class="' + cls + '" data-alert-key="' + esc(a.key) + '">'
-      + '<span>' + esc(a.message) + '</span>'
-      + '<button onclick="dismissAlert(this)">关闭</button>'
-      + '</div>';
-  }).join('');
+  const order = { error: 0, warning: 1, info: 2 };
+  const rows = alerts.slice().sort(
+    (a, b) => (order[a.level] ?? 9) - (order[b.level] ?? 9)
+  );
+  const errors = rows.filter(a => a.level === 'error').length;
+  const warns = rows.filter(a => a.level === 'warning').length;
+  const meta = {
+    error: ['严重错误', '✕'],
+    warning: ['警告', '!'],
+    info: ['提示', 'i'],
+  };
+  el.innerHTML = '<div class="alert-summary">'
+    + '<span class="as-title">通知中心</span>'
+    + '<span class="as-count">共 ' + rows.length + ' 条'
+    + (errors ? ' · <b class="as-error">' + errors + ' 个错误</b>' : '')
+    + (warns ? ' · <b class="as-warn">' + warns + ' 个警告</b>' : '')
+    + '</span></div>'
+    + rows.map(a => {
+      const level = meta[a.level] ? a.level : 'warning';
+      return '<div class="alert alert-' + level + '" data-alert-key="' + esc(a.key) + '">'
+        + '<span class="alert-ico">' + meta[level][1] + '</span>'
+        + '<div class="alert-body">'
+        + '<div class="alert-head"><b>' + meta[level][0] + '</b>'
+        + (a.time ? '<span class="alert-time">' + esc(fmtTime(a.time)) + '</span>' : '')
+        + '</div>'
+        + '<div class="alert-msg">' + esc(a.message) + '</div>'
+        + '</div>'
+        + '<button class="alert-close" onclick="dismissAlert(this)" title="关闭">×</button>'
+        + '</div>';
+    }).join('');
 }
 
 async function dismissAlert(btn) {
@@ -1886,11 +3289,11 @@ async function dismissAlert(btn) {
   if (box) box.remove();
 }
 
-const SOURCE_LABELS = { ccdi: '中纪检', bit: '校纪检' };
+const SOURCE_LABELS = { ccdi: '中纪检', bit: '校纪检', dzb: '党办规范' };
 
 function sourceTag(src) {
   const label = SOURCE_LABELS[src] || (src || '—');
-  const cls = src === 'ccdi' ? 'tag-src-ccdi' : (src === 'bit' ? 'tag-src-bit' : 'tag-no');
+  const cls = src === 'ccdi' ? 'tag-src-ccdi' : (src === 'bit' ? 'tag-src-bit' : (src === 'dzb' ? 'tag-src-dzb' : 'tag-no'));
   return '<span class="tag ' + cls + '">' + esc(label) + '</span>';
 }
 
@@ -1927,7 +3330,7 @@ function renderFiles(data) {
           ? ' <span class="tag tag-no">文件名补日期</span>' : '')
       + '</td>'
       + '<td>' + (f.category_path ? '<span class="tag tag-cat">' + esc(f.category_path) + '</span>' : '') + '</td>'
-      + '<td>' + esc(f.crawled_at || '') + '</td>'
+      + '<td>' + esc(f.crawled_at ? fmtTime(f.crawled_at) : '') + '</td>'
       + '<td>' + (f.uploaded_at
           ? '<span class="tag tag-yes">是</span>'
           : '<span class="tag tag-no">否</span>') + '</td>'
@@ -1940,6 +3343,7 @@ function renderFiles(data) {
   renderPager();
   updateSortArrows();
   renderVersionFamilies(data.multi_versions || []);
+  renderReplacementRecords(data.multi_versions || []);
 }
 
 function renderVersionFamilies(families) {
@@ -2038,7 +3442,7 @@ function changeVersionSearch(value) {
 }
 
 function setVersionSource(value) {
-  versionSource = ['ccdi', 'bit'].includes(value) ? value : 'all';
+  versionSource = ['ccdi', 'bit', 'dzb'].includes(value) ? value : 'all';
   versionPage = 1;
   renderVersionFamilyPage();
 }
@@ -2123,19 +3527,21 @@ async function refresh() {
   let data;
   try {
     const res = await fetch('/api/status');
+    if (!res.ok) throw new Error('HTTP ' + res.status);
     data = await res.json();
+    setConnBanner('');
   } catch (e) {
-    return;  // 本轮拿不到状态就跳过，下一次轮询继续
+    setConnBanner('无法获取运行状态（' + (e && e.message ? e.message : '网络错误') + '），界面显示的是上一次的数据。');
+    return;
   }
   try {
     const pr = (data.summary && data.summary.progress) || {};
-    uiStateBusy = ['ccdi', 'bit', 'upload'].some(
+    uiStateBusy = ['ccdi', 'bit', 'dzb', 'upload'].some(
       k => (pr[k] || {}).status === 'running'
     ) || !!(data.settings && (data.settings.migration_running || data.settings.index_building));
   } catch (e) {
     uiStateBusy = false;
   }
-  // 每段各自兜底：任何一段出错都不会让进度卡片停止刷新
   try { if (data.settings) applySettings(data.settings); }
   catch (e) { console.error('applySettings 失败', e); }
   try { renderAlerts(data.alerts); }
@@ -2143,33 +3549,48 @@ async function refresh() {
   const uploadRunning = data.settings ? !!data.settings.upload_running : false;
   const crawlRunning = data.settings ? !!data.settings.crawl_running : false;
   const migrationRunning = data.settings ? !!data.settings.migration_running : false;
-  if (prevUploadRunning && !uploadRunning) {
-    refreshAgentStatus();
-  }
+  if (prevUploadRunning && !uploadRunning) refreshAgentStatus();
   const runningNow = uploadRunning || crawlRunning || migrationRunning;
-  if (runningNow || prevRunningAny) {
-    loadFiles();
-  }
+  if (runningNow || prevRunningAny) loadFiles();
   prevUploadRunning = uploadRunning;
   prevRunningAny = runningNow;
+
   const s = data.summary;
+  const settings = data.settings || {};
+  lastSettings = settings;
+  const firstRun = !!settings.first_run_pending;
+  const schedulerOff = settings.scheduler_enabled === false;
+  const curCat = s.current_category
+    ? '<div class="pc-msg" style="margin-top:6px">当前分类：' + esc(s.current_category) + '</div>'
+    : '';
+  const throttleNext = settings.next_throttle_retry_at
+    ? '<div class="pc-msg" style="margin-top:6px">限流自动重试：'
+      + esc(fmtTime(settings.next_throttle_retry_at)) + '</div>'
+    : '';
+
+  try {
+    renderOverview(s, settings, firstRun, schedulerOff, curCat + throttleNext);
+  } catch (e) { console.error('renderOverview 失败', e); }
+
   try {
     renderAgentTaskCard(
       {
         progress: s.progress.upload,
         parse_queue: s.parse_queue || {},
         migration: s.dataset_migration || {},
-        version_index: (data.settings && data.settings.version_index_status) || {},
+        version_index: settings.version_index_status || {},
         backfill_status: s.backfill_status || {},
         date_progress: s.date_progress || {},
-        maintenance_flags: (data.settings && data.settings.maintenance_flags) || {}
+        maintenance_flags: settings.maintenance_flags || {}
       },
-      data.settings.parse_settings || {}
+      settings.parse_settings || {},
+      s
     );
   } catch (e) { console.error('renderAgentTaskCard 失败', e); }
-  lastSettings = data.settings || {};
-  const firstRun = data.settings ? !!data.settings.first_run_pending : false;
-  const schedulerOff = data.settings && data.settings.scheduler_enabled === false;
+
+  try { renderBackup(data.backup); }
+  catch (e) { console.error('renderBackup 失败', e); }
+
   try {
     renderUploadProgress(
       s.progress.upload,
@@ -2177,29 +3598,7 @@ async function refresh() {
       JSON.stringify(s.last_upload_time || {})
     );
   } catch (e) { console.error('renderUploadProgress 失败', e); }
-  const curCat = s.current_category
-    ? '<div class="pc-msg" style="margin-top:6px">当前分类：' + esc(s.current_category) + '</div>'
-    : '';
-  const throttleNext = (data.settings && data.settings.next_throttle_retry_at)
-    ? '<div class="pc-msg" style="margin-top:6px">限流自动重试：'
-      + esc(fmtTime(data.settings.next_throttle_retry_at)) + '</div>'
-    : '';
-  document.getElementById('summary').innerHTML =
-    progressCard('中纪检', s.progress.ccdi, s.last_crawl_time.ccdi, s.last_upload_time.ccdi,
-      curCat + throttleNext)
-    + progressCard('校纪检', s.progress.bit, s.last_crawl_time.bit, s.last_upload_time.bit)
-    + `<div class="card progress-card">
-      <div class="pc-title">今日 / 总量</div>
-      <div class="pc-msg" style="margin-top:2px">` +
-      (firstRun
-        ? '<span class="tag tag-first">首次执行</span>'
-        : '<span class="tag tag-daily">日常执行</span>') +
-      (schedulerOff ? ' <span class="tag tag-no">定时任务未启用</span>' : '') +
-      `</div>
-      <div class="pc-num">今日新增 ${s.today_new}</div>
-      <div class="pc-msg">文档总数 ${s.total_docs}（中纪检 ${s.count_ccdi} · 校纪检 ${s.count_bit}）</div>
-      <div class="pc-msg">上传任务：${s.progress.upload.message || '—'}</div>
-    </div>`;
+
   const panel = document.getElementById('category_panel');
   if (panel) renderCategoryPanel(panel, categoryPanel(s));
   const rangeCard = document.getElementById('range_card');
@@ -2208,7 +3607,7 @@ async function refresh() {
       + (ccdiRangeInfo(s.id_walk_ccdi) || '<div class="pc-msg">暂无记录</div>');
   }
   const failedCard = document.getElementById('failed_card');
-  if (failedCard) failedCard.innerHTML = failedCardHtml(data.settings || {});
+  if (failedCard) failedCard.innerHTML = failedCardHtml(settings);
 }
 
 // 子分类面板每秒都会刷新：内容没变就不重建；要重建时保留滚动位置与折叠状态，
@@ -2229,9 +3628,17 @@ function renderCategoryPanel(panel, html) {
 // 任务运行中 1 秒刷新一次（进度条更跟手），空闲时 5 秒
 async function refreshLoop() {
   try { await refresh(); } catch (e) { /* 忽略瞬时错误 */ }
-  setTimeout(refreshLoop, uiRunning ? 1000 : 5000);
+  setTimeout(refreshLoop, (uiRunning || backupRunningState) ? 1000 : 5000);
 }
 refreshLoop();
+try {
+  const savedPanel = localStorage.getItem('dsh_panel');
+  if (savedPanel && PANEL_META[savedPanel]) showPanel(savedPanel);
+} catch (e) { /* 隐私模式下 localStorage 不可用 */ }
+try {
+  const savedBackupRoot = localStorage.getItem('backup_root');
+  if (savedBackupRoot) document.getElementById('backup_root').value = savedBackupRoot;
+} catch (e) { /* ignore */ }
 refreshAgentStatus();
 loadFiles();
 setInterval(refreshAgentStatus, 30000);
@@ -2243,6 +3650,7 @@ setInterval(refreshAgentStatus, 30000);
 
 def create_monitor_app(controller) -> Flask:
     app = Flask(__name__)
+    backup_controller = BackupMigrationController(controller)
 
     @app.get("/")
     def index():
@@ -2269,11 +3677,34 @@ def create_monitor_app(controller) -> Flask:
             return min(100.0, round(100.0 * cur / total, 1))
 
         progress = snap.get("progress", {})
-        for key in ("ccdi", "bit", "upload"):
+        for key in ("ccdi", "bit", "dzb", "upload"):
             progress.setdefault(
                 key, {"status": "idle", "current": 0, "total": 0, "message": ""}
             )
             progress[key]["percent"] = prog_percent(progress[key])
+
+        # 每个来源的上传进度与今日新增（供总览卡片的三行子状态使用）
+        upload_stats: dict[str, dict[str, int]] = {}
+        today_by_source: dict[str, int] = {}
+        for source in ("ccdi", "bit", "dzb"):
+            rows = [d for d in docs if d.get("source") == source]
+            uploaded = sum(1 for d in rows if d.get("uploaded_at"))
+            with_doc_id = sum(
+                1
+                for d in rows
+                if d.get("uploaded_at") and d.get("ragflow_document_id")
+            )
+            upload_stats[source] = {
+                "total": len(rows),
+                "uploaded": uploaded,
+                "with_doc_id": with_doc_id,
+                "pending": max(0, len(rows) - uploaded),
+            }
+            today_by_source[source] = sum(
+                1
+                for d in rows
+                if str(d.get("crawled_at") or "").startswith(today)
+            )
 
         settings = controller.get_settings()
 
@@ -2283,9 +3714,12 @@ def create_monitor_app(controller) -> Flask:
                     "last_crawl_time": snap.get("last_crawl_time", {}),
                     "last_upload_time": snap.get("last_upload_time", {}),
                     "today_new": daily.get(today, 0),
+                    "today_by_source": today_by_source,
+                    "upload_stats": upload_stats,
                     "total_docs": len(docs),
                     "count_ccdi": sum(1 for d in docs if d.get("source") == "ccdi"),
                     "count_bit": sum(1 for d in docs if d.get("source") == "bit"),
+                    "count_dzb": sum(1 for d in docs if d.get("source") == "dzb"),
                     "progress": progress,
                     # 中纪检被跳过的子分类（界面标识 + 自动重试时间）
                     "skipped_ccdi": controller.skipped_categories(),
@@ -2302,6 +3736,7 @@ def create_monitor_app(controller) -> Flask:
                 },
                 "settings": settings,
                 "alerts": state.list_alerts(),
+                "backup": backup_controller.status(),
             }
         )
 
@@ -2385,9 +3820,14 @@ def create_monitor_app(controller) -> Flask:
                 mode=payload.get("mode"),
                 test_count=payload.get("test_count"),
                 test_source=payload.get("test_source"),
+                test_scope=payload.get("test_scope"),
+                test_sources=payload.get("test_sources"),
+                upload_scope=payload.get("upload_scope"),
+                upload_sources=payload.get("upload_sources"),
                 full_test=payload.get("full_test"),
                 test_schedule_mode=payload.get("test_schedule_mode"),
                 upload_mode=payload.get("upload_mode"),
+                task_mode=payload.get("task_mode"),
                 parallel=payload.get("parallel"),
                 crawl_interval_minutes=payload.get("crawl_interval_minutes"),
                 upload_interval_minutes=payload.get("upload_interval_minutes"),
@@ -2414,17 +3854,90 @@ def create_monitor_app(controller) -> Flask:
     @app.post("/api/crawl")
     def api_crawl():
         payload = request.get_json(silent=True) or {}
-        source = payload.get("source", "all")
-        if source not in ("all", "ccdi", "bit"):
-            return jsonify({"error": "source 必须为 all/ccdi/bit"}), 400
+        sources = payload.get("sources")
         try:
+            if sources is not None:
+                if not isinstance(sources, list):
+                    return jsonify({"error": "sources 必须是来源数组"}), 400
+                cleaned = [
+                    name for name in ("ccdi", "bit", "dzb") if name in sources
+                ]
+                if not cleaned:
+                    return jsonify({"error": "请至少勾选一个要爬取的来源"}), 400
+                return jsonify(controller.start_crawl(sources=cleaned))
+            source = payload.get("source", "all")
+            if source not in ("all", "ccdi", "bit", "dzb"):
+                return jsonify({"error": "source 必须为 all/ccdi/bit/dzb"}), 400
             return jsonify(controller.start_crawl(source))
         except RuntimeError as exc:
             return jsonify({"error": str(exc)}), 409
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+
+    @app.post("/api/repair_paths")
+    def api_repair_paths():
+        payload = request.get_json(silent=True) or {}
+        roots: dict[str, list[str]] = {}
+        dzb_root = str(payload.get("dzb_root") or "").strip()
+        if dzb_root:
+            roots["dzb"] = [dzb_root]
+        try:
+            return jsonify(controller.repair_local_paths(roots))
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("修复本地文件路径失败")
+            return jsonify({"error": f"{type(exc).__name__}: {exc}"}), 500
+
+    @app.get("/api/backup")
+    def api_backup_status():
+        return jsonify(backup_controller.status())
+
+    @app.post("/api/backup/scan")
+    def api_backup_scan():
+        payload = request.get_json(silent=True) or {}
+        try:
+            return jsonify(backup_controller.scan(payload.get("root")))
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        except RuntimeError as exc:
+            return jsonify({"error": str(exc)}), 409
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("扫描备份目录失败")
+            return jsonify({"error": f"{type(exc).__name__}: {exc}"}), 500
+
+    @app.post("/api/backup/start")
+    def api_backup_start():
+        payload = request.get_json(silent=True) or {}
+        try:
+            return jsonify(backup_controller.start(payload.get("root")))
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        except RuntimeError as exc:
+            return jsonify({"error": str(exc)}), 409
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("启动备份目录迁移失败")
+            return jsonify({"error": f"{type(exc).__name__}: {exc}"}), 500
+
+    @app.post("/api/backup/stop")
+    def api_backup_stop():
+        try:
+            return jsonify(backup_controller.stop())
+        except Exception as exc:  # noqa: BLE001
+            return jsonify({"error": f"{type(exc).__name__}: {exc}"}), 500
 
     @app.post("/api/upload")
     def api_upload():
+        payload = request.get_json(silent=True) or {}
+        sources = payload.get("sources")
         try:
+            if sources is not None:
+                if not isinstance(sources, list):
+                    return jsonify({"error": "sources 必须是来源数组"}), 400
+                cleaned = [
+                    name for name in ("ccdi", "bit", "dzb") if name in sources
+                ]
+                if not cleaned:
+                    return jsonify({"error": "请至少勾选一个要上传的来源"}), 400
+                return jsonify(controller.start_upload(sources=cleaned))
             return jsonify(controller.start_upload())
         except RuntimeError as exc:
             return jsonify({"error": str(exc)}), 409
@@ -2487,6 +4000,7 @@ def create_monitor_app(controller) -> Flask:
                     api_key=payload.get("api_key", ""),
                     dataset_name_ccdi=payload.get("dataset_name_ccdi", ""),
                     dataset_name_bit=payload.get("dataset_name_bit", ""),
+                    dataset_name_dzb=payload.get("dataset_name_dzb", ""),
                 )
             )
         except RuntimeError as exc:

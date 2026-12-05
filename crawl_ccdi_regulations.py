@@ -2411,6 +2411,8 @@ def _local_ccdi_keys_by_year(
     for doc_key, meta in documents.items():
         if meta.get("source") != "ccdi":
             continue
+        if not str(meta.get("pdf_path") or "").strip():
+            continue
         if meta.get("date_source") == "filename":
             # 文件名年份只作临时兜底，不参与网页数量比对。
             continue
@@ -2685,6 +2687,9 @@ def backfill_ccdi_publish_years(
     matched_local_keys: set[str] = set()
     for doc_key, meta in (snap.get("documents") or {}).items():
         if meta.get("source") != "ccdi":
+            continue
+        # 只对已落盘的本地 PDF 补日期/建索引；网页上有但没爬下来的不算
+        if not str(meta.get("pdf_path") or "").strip():
             continue
         match = re.fullmatch(r"ccdi:(\d+)", str(doc_key))
         if not match:

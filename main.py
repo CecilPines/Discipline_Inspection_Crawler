@@ -48,13 +48,16 @@ from crawl_common import (
     DEFAULT_USER_AGENTS,
     PlaywrightPdfExporter,
     load_config,
+    path_exists,
     resolve_bit_delay_range,
     resolve_detail_delay_range,
     resolve_delay_range,
+    resolve_dzb_delay_range,
     resolve_throttle_rounds,
     resolve_throttle_ranges,
 )
-from crawler_state import CrawlerState
+from crawl_dzb_regulations import crawl_dzb_regulations
+from crawler_state import SOURCE_LABELS, SOURCES, CrawlerState
 from daily_run_log import DailyRunLog
 from monitor_web_ui import run_monitor_server
 from ragflow_kb_uploader import (
@@ -248,11 +251,24 @@ def _update_ragflow_in_config(path: Path, updates: dict) -> None:
     _update_config_section_in_file(path, "ragflow", updates)
 
 
+def _resolve_source_selection(
+    source: str | None, sources: list[str] | None
+) -> list[str]:
+    """把单个 source / 多选 sources 统一成去重后的来源列表（固定顺序）。"""
+    if sources is not None:
+        selected = set(sources)
+        return [name for name in SOURCES if name in selected]
+    if not source or source == "all":
+        return list(SOURCES)
+    return [source] if source in SOURCES else []
+
+
 def run_crawl_jobs(
     state: CrawlerState,
     config: dict,
     source: str = "all",
     *,
+    sources: list[str] | None = None,
     max_items: int | None = None,
     stop_event: threading.Event | None = None,
     pause_event: threading.Event | None = None,
@@ -262,7 +278,7 @@ def run_crawl_jobs(
     retry_probe=None,
 ) -> dict[str, int]:
     """执行爬取环节。max_items 用于测试模式：每个来源最多爬取该数量。
-    parallel=True 且同时爬取两个来源时，中纪检与校纪检并行执行。
+    parallel=True 且同时爬取多个来源时，中纪检、校纪检、党办规范并行执行。
     categories 仅用于中纪检：只爬取这些导航码（重试被跳过的子分类）。
     retry_ids 仅用于中纪检：只重试这些失败编号，不动日常/首次运行的游标。
     """
@@ -273,6 +289,7 @@ def run_crawl_jobs(
     # 每条之间的随机间隔区间（秒）：两个站点各自独立配置
     delay_range = resolve_delay_range(crawl_cfg)
     bit_delay_range = resolve_bit_delay_range(crawl_cfg)
+    dzb_delay_range = resolve_dzb_delay_range(crawl_cfg)
     detail_delay_range = resolve_detail_delay_range(crawl_cfg)
     # 中纪检遇到站点限流页时逐轮的随机等待区间（秒）：默认 10~15 / 2~3 / 1~2 分钟
     throttle_ranges = resolve_throttle_ranges(crawl_cfg)
@@ -460,16 +477,47 @@ def run_crawl_jobs(
         )
         return int(bit_new)
 
-    want_ccdi = source in ("all", "ccdi")
-    want_bit = source in ("all", "bit")
+    def run_dzb() -> int:
+        logger.info("开始党办规范爬取")
+        try:
+            dzb_new = crawl_dzb_regulations(
+                output_dir,
+                state,
+                request_delay_seconds=dzb_delay_range,
+                max_items=max_items,
+                stop_event=stop_event,
+                pause_event=pause_event,
+            )
+        except Exception as exc:
+            logger.exception("党办规范爬取异常")
+            reason = f"{type(exc).__name__}: {exc}".replace("\n", " ")[:300]
+            state.set_progress(
+                "dzb",
+                status="error",
+                message=f"异常中断：{reason}",
+                extra={"scanned": 0, "new_count": 0, "loaded": 0, "pending": False},
+            )
+            state.set_alert(
+                "crawl_error_dzb",
+                f"党办规范爬取异常中断：{reason}",
+                level="error",
+            )
+            raise
+        logger.info("党办规范完成，新增 %s 个", dzb_new)
+        state.set_progress("dzb", extra={"last_crawl_new_count": int(dzb_new)})
+        return int(dzb_new)
 
-    results = {"ccdi": 0, "bit": 0}
-    if parallel and want_ccdi and want_bit:
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            futures = {
-                "ccdi": pool.submit(run_ccdi),
-                "bit": pool.submit(run_bit),
-            }
+    wanted = _resolve_source_selection(source, sources)
+
+    runners = {"ccdi": run_ccdi, "bit": run_bit, "dzb": run_dzb}
+
+    results = {name: 0 for name in SOURCES}
+    if not wanted:
+        logger.warning("爬取来源为空，跳过本轮")
+        return results
+    if parallel and len(wanted) > 1:
+        with ThreadPoolExecutor(max_workers=len(wanted)) as pool:
+            futures = {name: pool.submit(runners[name]) for name in wanted}
             for source_key, future in futures.items():
                 try:
                     results[source_key] = int(future.result())
@@ -477,10 +525,8 @@ def run_crawl_jobs(
                     logger.exception("%s 爬取失败", source_key)
         return results
 
-    if want_ccdi:
-        results["ccdi"] = run_ccdi()
-    if want_bit:
-        results["bit"] = run_bit()
+    for name in wanted:
+        results[name] = runners[name]()
     return results
 
 
@@ -491,6 +537,7 @@ def run_upload_jobs(
     immediate: bool = False,
     stop_event: threading.Event | None = None,
     pause_event: threading.Event | None = None,
+    sources: list[str] | None = None,
 ) -> None:
     """执行上传环节。immediate=True 时无视保留天数，上传全部待上传文件。"""
     logger.info("开始上传待处理 PDF")
@@ -500,6 +547,7 @@ def run_upload_jobs(
         immediate=immediate,
         stop_event=stop_event,
         pause_event=pause_event,
+        sources=sources,
     )
     logger.info("上传结果: %s", result)
 
@@ -516,7 +564,7 @@ class JobController:
         self._upload_running = False
         self._migration_running = False
         self._upload_was_interrupted = False
-        self._last_crawl_results = {"ccdi": 0, "bit": 0}
+        self._last_crawl_results = {name: 0 for name in SOURCES}
         self._index_building = False
         index_meta = state.get_version_index_status()
         self._index_ready = bool(index_meta.get("ready"))
@@ -525,11 +573,24 @@ class JobController:
         self.mode = "run"  # run | test
         self.test_count = 5
         self.test_source = "all"
+        self.test_scope = "all"  # all | selected
+        self.test_sources = list(SOURCES)
+        self.upload_scope = "all"  # all | selected
+        self.upload_sources = list(SOURCES)
         self.full_test = False
         self.test_schedule_mode = "interval"  # interval | daily
         # 上传方式：auto=爬取结束后按策略自动上传（默认，可用 config.yaml 的 upload.mode 调整）
         self.upload_mode = self._normalize_upload_mode(
             (config.get("upload", {}) or {}).get("mode", "auto")
+        )
+        # 任务模式（界面上的三选一）：
+        #   crawl_only   = 仅爬取（爬完不上传）
+        #   upload_only  = 仅上传（不爬取；没有版本索引时先建立）
+        #   crawl_upload = 爬取并自动上传（默认）
+        upload_cfg = config.get("upload", {}) or {}
+        self.task_mode = self._normalize_task_mode(
+            upload_cfg.get("task_mode")
+            or ("crawl_only" if self.upload_mode == "manual" else "crawl_upload")
         )
         self.parallel = bool(config.get("crawl", {}).get("parallel_sources", True))
         # 测试模式的间隔调度（分钟，0=关闭）
@@ -557,18 +618,46 @@ class JobController:
             enabled=bool(run_log_cfg.get("enabled", True)),
         )
 
+    def repair_local_paths(
+        self, extra_roots: dict[str, list[Path]] | None = None
+    ) -> dict:
+        """修复复制到服务器后失效的本地 PDF 路径，并重建索引。"""
+        roots: dict[str, list[Path]] = {}
+        paths_cfg = self.config.get("paths", {}) or {}
+        for source in SOURCES:
+            values: list[Path] = []
+            for key in (f"{source}_root", f"{source}_dir"):
+                raw = str(paths_cfg.get(key) or "").strip()
+                if raw:
+                    values.append(Path(raw).expanduser())
+            if values:
+                roots[source] = values
+        for source, values in (extra_roots or {}).items():
+            roots.setdefault(source, []).extend(Path(p).expanduser() for p in values)
+        result = self.state.repair_local_paths(self.output_dir, extra_roots=roots)
+        if result.get("repaired"):
+            meta = self.state.snapshot().get("version_index_meta") or {}
+            for source, source_meta in (meta.get("sources") or {}).items():
+                if source in SOURCES and int((source_meta or {}).get("missing") or 0) == 0:
+                    self.state.set_maintenance_flag(source, True)
+        return result
+
     def get_settings(self) -> dict:
         crawl_cfg = self.config.get("crawl", {}) or {}
         index_status = self.state.get_version_index_status()
         maintenance_flags = self.state.get_maintenance_flags()
         self._index_ready = all(
             bool(maintenance_flags.get(source))
-            for source in ("ccdi", "bit")
+            for source in self.selected_upload_sources()
         )
         return {
             "mode": self.mode,
             "test_count": self.test_count,
             "test_source": self.test_source,
+            "test_scope": self.test_scope,
+            "test_sources": list(self.test_sources),
+            "upload_scope": self.upload_scope,
+            "upload_sources": list(self.upload_sources),
             "full_test": self.full_test,
             "test_schedule_mode": self.test_schedule_mode,
             # 编号已经扫到上限时不再显示「首次执行」（避免旧标记一直挂着）
@@ -576,6 +665,7 @@ class JobController:
                 self.state.is_first_run() and self._ccdi_id_walk_pending()
             ),
             "upload_mode": self.upload_mode,
+            "task_mode": self.task_mode,
             "parallel": self.parallel,
             "crawl_interval_minutes": self.crawl_interval_minutes,
             "upload_interval_minutes": self.upload_interval_minutes,
@@ -647,9 +737,14 @@ class JobController:
         mode: str | None = None,
         test_count: int | None = None,
         test_source: str | None = None,
+        test_scope: str | None = None,
+        test_sources: list[str] | None = None,
+        upload_scope: str | None = None,
+        upload_sources: list[str] | None = None,
         full_test: bool | None = None,
         test_schedule_mode: str | None = None,
         upload_mode: str | None = None,
+        task_mode: str | None = None,
         parallel: bool | None = None,
         crawl_interval_minutes: int | None = None,
         upload_interval_minutes: int | None = None,
@@ -667,6 +762,13 @@ class JobController:
                 raise ValueError("upload_mode 必须为 auto 或 manual")
             self.upload_mode = upload_mode
             self._update_upload_config({"mode": upload_mode})
+        if task_mode is not None:
+            if task_mode not in ("crawl_only", "upload_only", "crawl_upload"):
+                raise ValueError(
+                    "task_mode 必须为 crawl_only / upload_only / crawl_upload"
+                )
+            self.task_mode = task_mode
+            self._update_upload_config({"task_mode": task_mode})
         if test_count is not None:
             try:
                 n = int(test_count)
@@ -685,9 +787,45 @@ class JobController:
             self.test_schedule_mode = test_schedule_mode
         if crawl_time is not None or upload_time is not None:
             self._update_schedule_times(crawl_time=crawl_time, upload_time=upload_time)
+        if test_sources is not None or test_scope is not None:
+            if test_scope is None:
+                test_scope = "selected"
+            if test_scope not in ("all", "selected"):
+                raise ValueError("test_scope 必须为 all 或 selected")
+            if test_scope == "all":
+                self.test_scope = "all"
+                self.test_sources = list(SOURCES)
+                self.test_source = "all"
+            else:
+                cleaned = _resolve_source_selection(None, list(test_sources or []))
+                if not cleaned:
+                    raise ValueError("请至少勾选一个要爬取的来源")
+                self.test_scope = "selected"
+                self.test_sources = cleaned
+                self.test_source = cleaned[0] if len(cleaned) == 1 else "all"
+        if upload_sources is not None or upload_scope is not None:
+            if upload_scope is None:
+                upload_scope = "selected"
+            if upload_scope not in ("all", "selected"):
+                raise ValueError("upload_scope 必须为 all 或 selected")
+            if upload_scope == "all":
+                self.upload_scope = "all"
+                self.upload_sources = list(SOURCES)
+            else:
+                cleaned = _resolve_source_selection(None, list(upload_sources or []))
+                if not cleaned:
+                    raise ValueError("请至少勾选一个要上传的来源")
+                self.upload_scope = "selected"
+                self.upload_sources = cleaned
         if test_source is not None:
-            if test_source not in ("all", "ccdi", "bit"):
-                raise ValueError("test_source 必须为 all/ccdi/bit")
+            if test_source not in ("all", *SOURCES):
+                raise ValueError("test_source 必须为 all/ccdi/bit/dzb")
+            if test_source == "all":
+                self.test_scope = "all"
+                self.test_sources = list(SOURCES)
+            else:
+                self.test_scope = "selected"
+                self.test_sources = [test_source]
             self.test_source = test_source
         if crawl_interval_minutes is not None:
             self.crawl_interval_minutes = self._parse_interval(crawl_interval_minutes)
@@ -734,6 +872,14 @@ class JobController:
         """upload.mode 取值归一化：manual=手动，其余（含缺省）=auto。"""
         return "manual" if str(value or "").strip().lower() == "manual" else "auto"
 
+    @staticmethod
+    def _normalize_task_mode(value) -> str:
+        """任务模式归一化：crawl_only / upload_only / crawl_upload。"""
+        text = str(value or "").strip().lower()
+        if text in ("crawl_only", "upload_only", "crawl_upload"):
+            return text
+        return "crawl_upload"
+
     def _config_info(self) -> dict:
         """供 UI 只读展示的关键配置项（不含密钥）。"""
         crawl_cfg = self.config.get("crawl", {}) or {}
@@ -763,6 +909,9 @@ class JobController:
             ),
             "crawl.bit_request_delay": self._delay_text(
                 resolve_bit_delay_range(crawl_cfg)
+            ),
+            "crawl.dzb_request_delay": self._delay_text(
+                resolve_dzb_delay_range(crawl_cfg)
             ),
             "crawl.throttle_wait": self._throttle_text(
                 resolve_throttle_ranges(crawl_cfg)
@@ -800,6 +949,9 @@ class JobController:
             "ragflow.chunk_method": rag.get("chunk_method", "laws"),
             "ragflow.dataset_name_ccdi": rag.get("dataset_name_ccdi", "中纪检"),
             "ragflow.dataset_name_bit": rag.get("dataset_name_bit", "校纪检"),
+            "ragflow.dataset_name_dzb": rag.get(
+                "dataset_name_dzb", "党办规范性文件"
+            ),
             "logging.run_log.enabled": (log_cfg.get("run_log", {}) or {}).get(
                 "enabled", True
             ),
@@ -885,6 +1037,18 @@ class JobController:
         if self.mode == "test" and not self.full_test:
             return self.test_count
         return None
+
+    def selected_test_sources(self) -> list[str]:
+        """测试模式当前勾选的来源：全量爬取=三个全选，否则只返回勾选的。"""
+        if self.test_scope != "selected":
+            return list(SOURCES)
+        return [name for name in SOURCES if name in self.test_sources]
+
+    def selected_upload_sources(self) -> list[str]:
+        """当前上传范围：全量上传=三个全选，否则只返回勾选的。"""
+        if self.upload_scope != "selected":
+            return list(SOURCES)
+        return [name for name in SOURCES if name in self.upload_sources]
 
     def _upload_schedule_configured(self) -> bool:
         return bool((self.config.get("schedule", {}) or {}).get("upload_time"))
@@ -977,13 +1141,16 @@ class JobController:
         """标记/取消“首次运行”，界面会据此显示提示。"""
         self.state.set_first_run(value)
 
-    def _version_index_is_ready(self) -> bool:
-        """上传门禁以两来源的日期/索引时效标志为准。"""
+    def _version_index_is_ready(
+        self, sources: list[str] | None = None
+    ) -> bool:
+        """上传门禁以各来源的日期/索引时效标志为准；可只检查选定来源。"""
         flags = self.state.get_maintenance_flags()
-        self._index_ready = all(
-            bool(flags.get(source)) for source in ("ccdi", "bit")
-        )
-        return self._index_ready
+        chosen = list(SOURCES) if sources is None else list(sources)
+        ready = bool(chosen) and all(bool(flags.get(source)) for source in chosen)
+        if sources is None:
+            self._index_ready = ready
+        return ready
 
     def recover_stale_progress(self) -> None:
         """进程启动时：把上次被强杀（Ctrl+C / kill）遗留的「运行中」状态改回空闲。
@@ -992,7 +1159,10 @@ class JobController:
         """
         snap = self.state.snapshot()
         names: list[str] = []
-        for source, label in (("ccdi", "中纪检"), ("bit", "校纪检"), ("upload", "上传")):
+        labels = [(source, SOURCE_LABELS[source]) for source in SOURCES] + [
+            ("upload", "上传")
+        ]
+        for source, label in labels:
             prog = (snap.get("progress", {}) or {}).get(source) or {}
             if prog.get("status") == "running":
                 if source == "upload":
@@ -1061,6 +1231,8 @@ class JobController:
         for doc_key, meta in docs.items():
             if not isinstance(meta, dict) or meta.get("publish_date"):
                 continue
+            if not path_exists(Path(str(meta.get("pdf_path") or ""))):
+                continue
             key = str(doc_key)
             if meta.get("source") == "ccdi" and re.fullmatch(r"ccdi:\d+", key):
                 missing_ccdi.append(dict(meta))
@@ -1072,24 +1244,22 @@ class JobController:
         """按来源统计可联网补录文档的日期完成度。"""
         docs = (snapshot or self.state.snapshot()).get("documents") or {}
         result = {
-            "ccdi": {
+            source: {
                 "total": 0,
                 "dated": 0,
                 "missing": 0,
                 "filename_dated": 0,
-            },
-            "bit": {
-                "total": 0,
-                "dated": 0,
-                "missing": 0,
-                "filename_dated": 0,
-            },
+            }
+            for source in SOURCES
         }
         for doc_key, meta in docs.items():
             if not isinstance(meta, dict):
                 continue
             source = str(meta.get("source") or "")
             if source not in result:
+                continue
+            # 日期补全/索引只针对已落盘的本地文件；网页上有但没爬下来的不算
+            if not str(meta.get("pdf_path") or "").strip():
                 continue
             result[source]["total"] += 1
             if meta.get("publish_date"):
@@ -1108,7 +1278,7 @@ class JobController:
             return {"ready": False, "building": True, "message": "索引正在准备"}
         flags = self.state.get_maintenance_flags()
         pending = [
-            source for source in ("ccdi", "bit")
+            source for source in SOURCES
             if not bool(flags.get(source))
         ]
         if not pending:
@@ -1117,7 +1287,7 @@ class JobController:
                 "ready": True,
                 "building": False,
                 "imported": 0,
-                "message": "中纪检、校纪检时效标志均为 true，沿用已有日期与索引",
+                "message": "各来源时效标志均为 true，沿用已有日期与索引",
             }
         # 首次运行不做“本地数量等于网页数量”的快速通过判断：
         # 即使某个年份数量碰巧相同，也逐页核对网页编号，避免漏号或错号。
@@ -1128,7 +1298,7 @@ class JobController:
             force_full_dates=bool(force_full_dates),
         )
         flags = self.state.get_maintenance_flags()
-        ready = all(bool(flags.get(source)) for source in ("ccdi", "bit"))
+        ready = all(bool(flags.get(source)) for source in SOURCES)
         errors = result.get("errors") or {}
         return {
             "ready": ready,
@@ -1501,6 +1671,10 @@ class JobController:
             stats_before["missing"] > 0
             or (source == "ccdi" and force_full_dates)
         )
+        # 党办规范的年份直接来自目录接口，没有“联网补日期”的入口；
+        # 个别年份缺失时允许以「年份未知」入库，不阻塞索引和上传。
+        if source == "dzb":
+            needs_date_scan = False
         if needs_date_scan:
             self.state.reset_backfill_progress(source)
             logger.info(
@@ -1633,14 +1807,14 @@ class JobController:
 
     def run_date_index_maintenance(
         self,
-        sources: list[str] | tuple[str, ...] = ("ccdi", "bit"),
+        sources: list[str] | tuple[str, ...] = SOURCES,
         *,
         force_full_dates: bool = False,
     ) -> dict[str, bool]:
         """并行执行各来源日期补全和索引建立；true 的来源直接沿用。"""
-        requested = [source for source in sources if source in ("ccdi", "bit")]
+        requested = [source for source in sources if source in SOURCES]
         if not requested:
-            return {"ccdi": True, "bit": True}
+            return {source: True for source in SOURCES}
         if self._index_building:
             raise RuntimeError("日期补全/索引建立正在进行")
         self._index_building = True
@@ -1696,25 +1870,24 @@ class JobController:
             self._index_building = False
         flags = self.state.get_maintenance_flags()
         self._index_ready = all(
-            bool(flags.get(source)) for source in ("ccdi", "bit")
+            bool(flags.get(source)) for source in SOURCES
         )
         return {
-            "ccdi": bool(flags.get("ccdi")),
-            "bit": bool(flags.get("bit")),
+            **{source: bool(flags.get(source)) for source in SOURCES},
             "errors": errors,
         }
 
     def _post_crawl_maintenance_and_upload(
-        self, source: str, *, was_first_run: bool
+        self, source: str, *, was_first_run: bool, allow_upload: bool = True
     ) -> None:
-        """爬取后：有更新才置 false，补日期/索引完成后再上传。"""
+        """爬取后：有更新才置 false，补日期/索引完成后再上传（仅爬取模式跳过上传）。"""
         flags = self.state.get_maintenance_flags()
         targets: list[str] = []
         if was_first_run:
             self.state.set_all_maintenance_flags(False)
-            targets = ["ccdi", "bit"]
+            targets = list(SOURCES)
         else:
-            for item in ("ccdi", "bit"):
+            for item in SOURCES:
                 if self._last_crawl_results.get(item, 0) > 0:
                     self.state.set_maintenance_flag(item, False)
                     targets.append(item)
@@ -1731,17 +1904,17 @@ class JobController:
         )
         if not all(
             bool(self.state.get_maintenance_flags().get(item))
-            for item in ("ccdi", "bit")
+            for item in SOURCES
         ):
             logger.error(
                 "日期/索引维护未完成，跳过上传：%s", result.get("errors") or result
             )
             return
-        if self.upload_mode != "auto":
-            logger.info("日期补全和版本索引已完成；上传方式为手动，等待用户上传")
+        if not allow_upload:
+            logger.info("日期补全和版本索引已完成；当前为「仅爬取」模式，跳过自动上传")
             return
         logger.info("日期补全和版本索引已完成，开始上传最新版本")
-        self.upload_now_sync()
+        self.upload_now_sync(sources=self.selected_upload_sources())
 
     def _upload_pass(self, stop_event: threading.Event | None = None) -> None:
         """执行一次“立即上传”（跳过已上传的），供首次运行的批量上传循环调用。"""
@@ -1749,12 +1922,17 @@ class JobController:
             self._upload_running
             or self._migration_running
             or self._index_building
-            or not self._version_index_is_ready()
+            or not self._version_index_is_ready(self.selected_upload_sources())
         ):
             return
         self._upload_running = True
         try:
-            self._upload_blocking(True, stop_event, None)
+            self._upload_blocking(
+                True,
+                stop_event,
+                None,
+                sources=self.selected_upload_sources(),
+            )
         finally:
             self._upload_running = False
 
@@ -1795,8 +1973,21 @@ class JobController:
         ):
             logger.warning("定时爬取跳过：已有任务运行中（这个时间点不再补跑，等下一天）")
             return
-        source = self.test_source if self.mode == "test" else "all"
-        self.crawl_sync(source=source, max_items=self._max_items_for_mode())
+        if self.task_mode == "upload_only":
+            logger.info("任务模式为「仅上传」，跳过本次定时爬取")
+            return
+        if self.mode == "test":
+            selected = self.selected_test_sources()
+            if not selected:
+                logger.warning("测试模式未勾选任何来源，跳过本次定时爬取")
+                return
+            self.crawl_sync(
+                source="all",
+                max_items=self._max_items_for_mode(),
+                sources=selected,
+            )
+            return
+        self.crawl_sync(source="all", max_items=self._max_items_for_mode())
 
     def scheduled_upload(self) -> None:
         """定时任务触发的上传：测试模式立即推送全部待上传，运行模式按保留天数。
@@ -1811,8 +2002,8 @@ class JobController:
         ):
             logger.warning("定时上传跳过：爬取、维护或上传任务正在运行")
             return
-        if not self._version_index_is_ready():
-            logger.warning("定时上传跳过：版本索引未就绪")
+        if not self._version_index_is_ready(self.selected_upload_sources()):
+            logger.warning("定时上传跳过：所选来源的版本索引未就绪")
             return
         # 测试模式的「间隔（分钟）」上传不走这里（由 _interval_loop 直接触发），
         # 所以到这里的是：运行模式，或测试模式的「按每日时间点」。
@@ -1930,14 +2121,16 @@ class JobController:
         pause_event: threading.Event | None = None,
         parallel: bool = False,
         categories: list[str] | None = None,
+        sources: list[str] | None = None,
     ) -> dict[str, int]:
         self._begin_run_log()
-        self._last_crawl_results = {"ccdi": 0, "bit": 0}
+        self._last_crawl_results = {name: 0 for name in SOURCES}
         try:
             results = run_crawl_jobs(
                 self.state,
                 self.config,
                 source=source,
+                sources=sources,
                 max_items=max_items,
                 stop_event=stop_event,
                 pause_event=pause_event,
@@ -1946,8 +2139,7 @@ class JobController:
                 retry_probe=self._retry_probe,
             )
             self._last_crawl_results = {
-                "ccdi": int((results or {}).get("ccdi", 0)),
-                "bit": int((results or {}).get("bit", 0)),
+                name: int((results or {}).get(name, 0)) for name in SOURCES
             }
             return self._last_crawl_results
         finally:
@@ -2002,6 +2194,7 @@ class JobController:
         immediate: bool,
         stop_event: threading.Event | None,
         pause_event: threading.Event | None = None,
+        sources: list[str] | None = None,
     ) -> None:
         self.state.clear_alert("upload_error")
         run_upload_jobs(
@@ -2010,10 +2203,24 @@ class JobController:
             immediate=immediate,
             stop_event=stop_event,
             pause_event=pause_event,
+            sources=self.selected_upload_sources() if sources is None else sources,
         )
 
-    def crawl_sync(self, source: str = "all", max_items: int | None = None) -> None:
+    def crawl_sync(
+        self,
+        source: str = "all",
+        max_items: int | None = None,
+        *,
+        upload_after: bool | None = None,
+        sources: list[str] | None = None,
+    ) -> None:
         """同步执行爬取（定时任务 / 首次运行 / 命令行用）。"""
+        if self.task_mode == "upload_only":
+            logger.info("任务模式为「仅上传」，跳过爬取，改为上传本地未上传文件")
+            self.upload_only_sync()
+            return
+        if upload_after is None:
+            upload_after = self.task_mode == "crawl_upload"
         if (
             self._crawl_running
             or self._upload_running
@@ -2030,17 +2237,24 @@ class JobController:
         self._crawl_running = True
         try:
             self._crawl_blocking(
-                source, max_items, self._stop_event, self._pause_event, self.parallel
+                source,
+                max_items,
+                self._stop_event,
+                self._pause_event,
+                self.parallel,
+                sources=sources,
             )
         finally:
             self._crawl_running = False
-        self._after_crawl(source)
+        self._after_crawl(source, sources=sources)
         if not self._stop_event.is_set():
             self._post_crawl_maintenance_and_upload(
-                source, was_first_run=first_time
+                source, was_first_run=first_time, allow_upload=upload_after
             )
 
-    def _after_crawl(self, source: str) -> None:
+    def _after_crawl(
+        self, source: str, *, sources: list[str] | None = None
+    ) -> None:
         """一轮爬取结束后的收尾：安排跳过分类重试、判断首次运行是否完成。"""
         self._retry_round = 0
         self.schedule_skipped_retry()
@@ -2048,9 +2262,16 @@ class JobController:
         self.schedule_throttle_retry()
         # 有失败编号就开启失败批量重试（30 分钟一轮，最多 3 轮）
         self.schedule_failed_retry()
+        if sources is not None and set(sources) != set(SOURCES):
+            # 只勾选了部分来源（测试模式）：不能据此判定首次全量已经跑完
+            return
         if not self.state.is_first_run():
             return
-        need = {"ccdi", "bit"} if source == "all" else {source}
+        need = (
+            set(sources)
+            if sources is not None
+            else (set(SOURCES) if source == "all" else {source})
+        )
         # 兜底：中纪检已凑够库总量也算跑完（旧版本可能没写 pass_done）
         if "ccdi" in need and not self.state.is_pass_done("ccdi"):
             snap = self.state.snapshot()
@@ -2201,11 +2422,12 @@ class JobController:
     # 失败编号（failed_ids）批量重试：30 分钟一轮，最多 3 轮
     # ------------------------------------------------------------------
     def reconcile_startup(self) -> bool:
-        """启动对账：两个来源都齐了就直接清掉「首次执行」与所有续爬/重试状态。"""
+        """启动对账：三个来源都齐了就直接清掉「首次执行」与所有续爬/重试状态。"""
         snap = self.state.snapshot()
         docs = snap.get("documents") or {}
         ccdi = sum(1 for d in docs.values() if d.get("source") == "ccdi")
         bit = sum(1 for d in docs.values() if d.get("source") == "bit")
+        dzb = sum(1 for d in docs.values() if d.get("source") == "dzb")
         ccdi_total = int(
             ((snap.get("total_estimate") or {}).get("ccdi") or {}).get("value") or 0
         )
@@ -2235,14 +2457,25 @@ class JobController:
         if bit_total is None:
             # 读不到就退回上次记录的总数，避免因为一次网络抖动导致对账不通过
             bit_total = self.state.get_source_total("bit") or 0
+        # 党办规范的总数在爬取时由目录接口写入；启动对账不再额外请求站点
+        dzb_total = self.state.get_source_total("dzb") or 0
         logger.info(
-            "启动对账：中纪检 %s/%s，校纪检 %s/%s",
+            "启动对账：中纪检 %s/%s，校纪检 %s/%s，党办规范 %s/%s",
             ccdi,
             ccdi_total or "?",
             bit,
             bit_total if bit_total is not None else "?",
+            dzb,
+            dzb_total or "?",
         )
-        if not (ccdi_total and bit_total and ccdi >= ccdi_total and bit >= bit_total):
+        if not (
+            ccdi_total
+            and bit_total
+            and dzb_total
+            and ccdi >= ccdi_total
+            and bit >= bit_total
+            and dzb >= dzb_total
+        ):
             return False
         self.state.set_first_run(False)
         self.state.reset_pass_done()
@@ -2407,7 +2640,9 @@ class JobController:
         self._after_crawl("ccdi")
         if not self._stop_event.is_set():
             self._post_crawl_maintenance_and_upload(
-                "ccdi", was_first_run=was_first
+                "ccdi",
+                was_first_run=was_first,
+                allow_upload=self.task_mode == "crawl_upload",
             )
 
     def start_failed_retry_now(self) -> dict:
@@ -2441,7 +2676,9 @@ class JobController:
             self._after_crawl("ccdi")
             if not self._stop_event.is_set():
                 self._post_crawl_maintenance_and_upload(
-                    "ccdi", was_first_run=was_first
+                    "ccdi",
+                    was_first_run=was_first,
+                    allow_upload=self.task_mode == "crawl_upload",
                 )
             remaining = self._failed_ids()
             if not remaining:
@@ -2466,8 +2703,8 @@ class JobController:
         ):
             logger.warning("上传跳过：已有任务运行中")
             return
-        if not self._version_index_is_ready():
-            logger.warning("上传跳过：版本索引尚未就绪")
+        if not self._version_index_is_ready(self.selected_upload_sources()):
+            logger.warning("上传跳过：所选来源的版本索引尚未就绪")
             return
         self._stop_event.clear()
         self._pause_event.clear()
@@ -2477,7 +2714,7 @@ class JobController:
         finally:
             self._upload_running = False
 
-    def upload_now_sync(self) -> None:
+    def upload_now_sync(self, *, sources: list[str] | None = None) -> None:
         """同步执行立即上传（首次运行 / 命令行用）。"""
         if (
             self._upload_running
@@ -2487,26 +2724,41 @@ class JobController:
         ):
             logger.warning("立即上传跳过：已有任务运行中")
             return
-        if not self._version_index_is_ready():
-            logger.warning("立即上传跳过：版本索引尚未就绪")
+        chosen = self.selected_upload_sources() if sources is None else list(sources)
+        if not chosen:
+            logger.warning("立即上传跳过：没有选择上传来源")
+            return
+        if not self._version_index_is_ready(chosen):
+            logger.warning("立即上传跳过：所选来源的版本索引尚未就绪")
             return
         self._stop_event.clear()
         self._pause_event.clear()
         self._upload_running = True
         try:
-            self._upload_blocking(True, self._stop_event, self._pause_event)
+            self._upload_blocking(
+                True, self._stop_event, self._pause_event, sources=sources
+            )
         finally:
             self._upload_running = False
 
-    def _run_crawl_with_upload(self, source: str, *, async_upload: bool) -> None:
-        """执行一次爬取，并按上传策略处理后续上传（UI 与命令行 --crawl-now 共用）。"""
+    def _run_crawl_with_upload(
+        self,
+        source: str,
+        *,
+        async_upload: bool,
+        upload_after: bool | None = None,
+        sources: list[str] | None = None,
+    ) -> None:
+        """执行一次爬取，并按任务模式决定是否自动上传（UI 与命令行共用）。"""
+        if upload_after is None:
+            upload_after = self.task_mode == "crawl_upload"
+        selected = _resolve_source_selection(source, sources)
+        if not selected:
+            logger.warning("未选择任何爬取来源，跳过本轮")
+            return
         max_items = self._max_items_for_mode()
         # 点下「开始」立刻给卡片一个反馈：浏览器启动要几秒，不能看起来像没反应
-        starting = []
-        if source in ("all", "ccdi"):
-            starting.append("ccdi")
-        if source in ("all", "bit") and (source == "bit" or self.parallel):
-            starting.append("bit")
+        starting = selected if self.parallel else selected[:1]
         for item in starting:
             prog = (self.state.snapshot().get("progress") or {}).get(item) or {}
             # 新一轮开始：收起上一次的「异常中断」横幅（卡片会变成运行中）
@@ -2515,7 +2767,11 @@ class JobController:
                 self.state.set_progress(
                     item,
                     status="running",
-                    message="已启动，正在初始化浏览器…",
+                    message=(
+                        "已启动，正在读取目录…"
+                        if item == "dzb"
+                        else "已启动，正在初始化浏览器…"
+                    ),
                     extra={"pending": False},
                 )
         # 首次运行判定：以「首次执行」标记为准（中途重启后标记仍在），
@@ -2528,19 +2784,24 @@ class JobController:
         self._crawl_running = True
         try:
             self._crawl_blocking(
-                source, max_items, self._stop_event, self._pause_event, self.parallel
+                source,
+                max_items,
+                self._stop_event,
+                self._pause_event,
+                self.parallel,
+                sources=selected,
             )
         except Exception:
             logger.exception("爬取失败")
         finally:
             self._crawl_running = False
         # 本次爬取若跳过了中纪检子分类，按配置的间隔安排自动重试
-        self._after_crawl(source)
+        self._after_crawl(source, sources=selected)
         if self._stop_event.is_set():
             logger.info("爬取已终止，跳过日期补全、索引和上传")
             return
         self._post_crawl_maintenance_and_upload(
-            source, was_first_run=first_time
+            source, was_first_run=first_time, allow_upload=upload_after
         )
 
     def crawl_now_sync(self, source: str = "all") -> None:
@@ -2553,10 +2814,104 @@ class JobController:
         ):
             logger.warning("爬取跳过：已有任务运行中")
             return
-        self._run_crawl_with_upload(source, async_upload=False)
+        if self.task_mode == "upload_only":
+            self.upload_only_sync()
+            return
+        self._run_crawl_with_upload(
+            source,
+            async_upload=False,
+            upload_after=self.task_mode == "crawl_upload",
+        )
 
-    def start_crawl(self, source: str = "all") -> dict:
-        """UI 触发：异步执行爬取；结束后按设置决定是否自动上传。"""
+    def _ensure_index_for_upload(self) -> None:
+        """仅上传模式：没有就绪的版本索引时先建立一次。"""
+        if self._version_index_is_ready(self.selected_upload_sources()):
+            return
+        self.state.set_progress(
+            "upload",
+            status="running",
+            message="「仅上传」模式：版本索引尚未就绪，正在建立…",
+        )
+        result = self.prepare_version_index_on_startup()
+        if not result.get("ready"):
+            raise RuntimeError(
+                result.get("message") or "版本索引建立失败，暂时无法上传"
+            )
+
+    def _upload_only_error(self, reason: str) -> None:
+        self.state.set_progress(
+            "upload", status="error", message=f"仅上传任务异常：{reason}"
+        )
+        self.state.set_alert(
+            "upload_error", f"仅上传任务异常中断：{reason}", level="error"
+        )
+
+    def upload_only_sync(self, *, sources: list[str] | None = None) -> None:
+        """同步执行一次「仅上传」：必要时先建索引，再上传本地未上传文件。"""
+        if (
+            self._upload_running
+            or self._crawl_running
+            or self._migration_running
+            or self._index_building
+        ):
+            logger.warning("仅上传跳过：已有任务运行中")
+            return
+        self._stop_event.clear()
+        self._pause_event.clear()
+        self.state.clear_alert("upload_error")
+        self._upload_running = True
+        try:
+            self._ensure_index_for_upload()
+            self._upload_blocking(
+                True, self._stop_event, self._pause_event, sources=sources
+            )
+        except Exception as exc:
+            logger.exception("仅上传任务失败")
+            reason = f"{type(exc).__name__}: {exc}".replace("\n", " ")[:400]
+            self._upload_only_error(reason)
+        finally:
+            self._upload_running = False
+
+    def start_upload_only(self, *, sources: list[str] | None = None) -> dict:
+        """UI 触发「仅上传」：不爬取；没有版本索引时先建立，再上传本地未上传文件。"""
+        if (
+            self._upload_running
+            or self._crawl_running
+            or self._migration_running
+            or self._index_building
+        ):
+            raise RuntimeError("已有任务运行中")
+        self._stop_event.clear()
+        self._pause_event.clear()
+        self._upload_running = True
+        needs_index = not self._version_index_is_ready()
+
+        def worker() -> None:
+            try:
+                self.state.clear_alert("upload_error")
+                self._ensure_index_for_upload()
+                self._upload_blocking(
+                    True, self._stop_event, self._pause_event, sources=sources
+                )
+            except Exception as exc:
+                logger.exception("UI 触发的仅上传任务失败")
+                reason = f"{type(exc).__name__}: {exc}".replace("\n", " ")[:400]
+                self._upload_only_error(reason)
+            finally:
+                self._upload_running = False
+
+        threading.Thread(target=worker, daemon=True, name="ui-upload-only").start()
+        return {"started": True, "task": "upload", "build_index": needs_index}
+
+    def start_crawl(
+        self, source: str = "all", *, sources: list[str] | None = None
+    ) -> dict:
+        """UI 触发：按任务模式执行「仅上传」或「爬取（可选自动上传）」。"""
+        if self.task_mode == "upload_only":
+            return self.start_upload_only(sources=self.selected_upload_sources())
+        selected = _resolve_source_selection(source, sources)
+        if not selected:
+            raise RuntimeError("请至少勾选一个要爬取的来源")
         if (
             self._crawl_running
             or self._upload_running
@@ -2570,10 +2925,16 @@ class JobController:
         self._stop_event.clear()
         self._pause_event.clear()
         self._crawl_running = True
+        upload_after = self.task_mode == "crawl_upload"
 
         def worker() -> None:
             try:
-                self._run_crawl_with_upload(source, async_upload=True)
+                self._run_crawl_with_upload(
+                    source,
+                    async_upload=True,
+                    upload_after=upload_after,
+                    sources=selected,
+                )
             finally:
                 self._crawl_running = False
 
@@ -2581,12 +2942,18 @@ class JobController:
         return {
             "started": True,
             "mode": self.mode,
+            "task_mode": self.task_mode,
             "source": source,
+            "sources": selected,
             "max_items": max_items,
         }
 
     def start_upload(
-        self, *, allow_during_crawl: bool = False, immediate: bool = True
+        self,
+        *,
+        allow_during_crawl: bool = False,
+        immediate: bool = True,
+        sources: list[str] | None = None,
     ) -> dict:
         """异步上传；默认只允许空闲时（UI 的「立即上传」）。
 
@@ -2600,8 +2967,11 @@ class JobController:
             or (self._crawl_running and not allow_during_crawl)
         ):
             raise RuntimeError("已有任务运行中")
-        if not self._version_index_is_ready():
-            raise RuntimeError("版本索引尚未就绪，暂时不能上传")
+        chosen = self.selected_upload_sources() if sources is None else list(sources)
+        if not chosen:
+            raise RuntimeError("请至少勾选一个要上传的来源")
+        if not self._version_index_is_ready(chosen):
+            raise RuntimeError("所选来源的版本索引尚未就绪，暂时不能上传")
         if not self._crawl_running:
             # 爬取在跑时不要动这两个事件，否则会把用户暂停的任务"顺带"继续
             self._stop_event.clear()
@@ -2612,7 +2982,16 @@ class JobController:
 
         def worker() -> None:
             try:
-                self._upload_blocking(immediate, self._stop_event, self._pause_event)
+                self._upload_blocking(
+                    immediate,
+                    self._stop_event,
+                    self._pause_event,
+                    sources=(
+                        self.selected_upload_sources()
+                        if sources is None
+                        else sources
+                    ),
+                )
             except Exception as exc:
                 logger.exception("UI 触发的上传失败")
                 reason = f"{type(exc).__name__}: {exc}".replace("\n", " ")[:400]
@@ -2663,8 +3042,8 @@ class JobController:
                 "started": False,
                 "reason": "爬取正在运行，等待其后续处理",
             }
-        if not self._version_index_is_ready():
-            return {"started": False, "reason": "版本索引尚未就绪"}
+        if not self._version_index_is_ready(self.selected_upload_sources()):
+            return {"started": False, "reason": "所选来源的版本索引尚未就绪"}
         self.state.set_progress(
             "upload",
             status="running",
@@ -2877,10 +3256,19 @@ class JobController:
                     or self._migration_running
                     or self._index_building
                 ):
-                    logger.info("测试模式间隔触发：开始爬取（%s）", self.test_source)
-                    self.crawl_sync(
-                        source=self.test_source, max_items=self._max_items_for_mode()
-                    )
+                    selected = self.selected_test_sources()
+                    if not selected:
+                        logger.warning("测试模式未勾选任何来源，跳过本次间隔爬取")
+                    else:
+                        logger.info(
+                            "测试模式间隔触发：开始爬取（%s）",
+                            "、".join(selected),
+                        )
+                        self.crawl_sync(
+                            source="all",
+                            max_items=self._max_items_for_mode(),
+                            sources=selected,
+                        )
             if self._next_upload_at and now >= self._next_upload_at:
                 self._next_upload_at = self._compute_next(self.upload_interval_minutes)
                 if not (
@@ -2916,6 +3304,7 @@ class JobController:
         for label, name_key, id_key in (
             ("中纪检", "dataset_name_ccdi", "dataset_id_ccdi"),
             ("校纪检", "dataset_name_bit", "dataset_id_bit"),
+            ("党办规范", "dataset_name_dzb", "dataset_id_dzb"),
         ):
             name = str(rag_cfg.get(name_key) or label)
             configured = str(rag_cfg.get(id_key) or "")
@@ -2938,7 +3327,7 @@ class JobController:
             target_ids.extend(matched)
         target_ids = list(dict.fromkeys(target_ids))
         if not target_ids:
-            raise RuntimeError("没有找到中纪检或校纪检知识库")
+            raise RuntimeError("没有找到中纪检、校纪检或党办规范知识库")
 
         result = uploader.cancel_active_parsing(target_ids)
         cancelled_by_dataset = {
@@ -2999,15 +3388,22 @@ class JobController:
         )
         return result
 
-    def _persist_dataset_ids(self, ccdi_id: str, bit_id: str) -> None:
+    def _persist_dataset_ids(
+        self, ccdi_id: str, bit_id: str, dzb_id: str = ""
+    ) -> None:
         rag = self.config.setdefault("ragflow", {})
         rag["dataset_id_ccdi"] = ccdi_id
         rag["dataset_id_bit"] = bit_id
+        rag["dataset_id_dzb"] = dzb_id
         if self.config_path:
             try:
                 _update_ragflow_in_config(
                     self.config_path,
-                    {"dataset_id_ccdi": ccdi_id, "dataset_id_bit": bit_id},
+                    {
+                        "dataset_id_ccdi": ccdi_id,
+                        "dataset_id_bit": bit_id,
+                        "dataset_id_dzb": dzb_id,
+                    },
                 )
             except OSError as exc:
                 logger.warning(
@@ -3048,9 +3444,10 @@ class JobController:
             logger.warning(message)
             return
         message = (
-            "迁库完成：中纪检 {} 条、校纪检 {} 条最新文件已重新上传".format(
+            "迁库完成：中纪检 {} 条、校纪检 {} 条、党办规范 {} 条最新文件已重新上传".format(
                 result.get("uploaded", {}).get("ccdi", 0),
                 result.get("uploaded", {}).get("bit", 0),
+                result.get("uploaded", {}).get("dzb", 0),
             )
         )
         self.state.set_progress(
@@ -3072,7 +3469,7 @@ class JobController:
         progress = self.state.snapshot().get("progress") or {}
         if any(
             (progress.get(key) or {}).get("status") == "running"
-            for key in ("ccdi", "bit", "upload")
+            for key in (*SOURCES, "upload")
         ):
             raise RuntimeError("状态文件显示仍有任务运行中，无法迁库")
         self._stop_event.clear()
@@ -3113,25 +3510,35 @@ class JobController:
         api_key: str,
         dataset_name_ccdi: str,
         dataset_name_bit: str,
+        dataset_name_dzb: str = "",
     ) -> dict:
-        """修改学科智能体地址、API Key 与两个库名称，并写回配置文件。"""
+        """修改学科智能体地址、API Key 与各来源库名称，并写回配置文件。"""
         if self._crawl_running or self._upload_running or self._migration_running:
             raise RuntimeError("已有任务运行中，无法修改学科智能体配置")
         rag = self.config.setdefault("ragflow", {})
         old_base_url = str(rag.get("base_url") or "").rstrip("/")
-        old_names = (rag.get("dataset_name_ccdi"), rag.get("dataset_name_bit"))
+        old_names = (
+            rag.get("dataset_name_ccdi"),
+            rag.get("dataset_name_bit"),
+            rag.get("dataset_name_dzb"),
+        )
         rag["base_url"] = (base_url or "").strip().rstrip("/")
         rag["api_key"] = (api_key or "").strip()
         rag["dataset_name_ccdi"] = (dataset_name_ccdi or "").strip() or "中纪检"
         rag["dataset_name_bit"] = (dataset_name_bit or "").strip() or "校纪检"
+        rag["dataset_name_dzb"] = (
+            dataset_name_dzb or ""
+        ).strip() or "党办规范性文件"
         # 库名变了就不能继续沿用旧库 ID，否则上传会写进原库。
         if (
             old_base_url != rag["base_url"]
             or old_names[0] != rag["dataset_name_ccdi"]
             or old_names[1] != rag["dataset_name_bit"]
+            or old_names[2] != rag["dataset_name_dzb"]
         ):
             rag["dataset_id_ccdi"] = ""
             rag["dataset_id_bit"] = ""
+            rag["dataset_id_dzb"] = ""
         if self.config_path:
             _update_ragflow_in_config(
                 self.config_path,
@@ -3140,8 +3547,10 @@ class JobController:
                     "api_key": rag["api_key"],
                     "dataset_name_ccdi": rag["dataset_name_ccdi"],
                     "dataset_name_bit": rag["dataset_name_bit"],
+                    "dataset_name_dzb": rag["dataset_name_dzb"],
                     "dataset_id_ccdi": rag.get("dataset_id_ccdi", ""),
                     "dataset_id_bit": rag.get("dataset_id_bit", ""),
+                    "dataset_id_dzb": rag.get("dataset_id_dzb", ""),
                 },
             )
         return {"saved": True}
@@ -3166,7 +3575,9 @@ def start_scheduler(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="纪律法规爬虫（中纪检 + 校纪检）")
+    parser = argparse.ArgumentParser(
+        description="纪律法规爬虫（中纪检 + 校纪检 + 党办规范）"
+    )
     parser.add_argument("--config", type=Path, default=None, help="配置文件路径")
     parser.add_argument("--output-dir", type=Path, default=None, help="覆盖 config 中的输出目录")
     parser.add_argument(
@@ -3176,7 +3587,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--source",
-        choices=["all", "ccdi", "bit"],
+        choices=["all", *SOURCES],
         default="all",
         help="立即爬取时的来源（默认全部）",
     )
@@ -3185,12 +3596,15 @@ def main() -> None:
     parser.add_argument(
         "--no-schedule",
         action="store_true",
-        help="不注册定时任务（仅在同时加 --no-ui 时生效；开着界面会照常启动定时任务）",
+        help="不注册定时任务（仅在同时加 --no-ui 时生效；--no-auto-start 也会禁用定时任务）",
     )
     parser.add_argument(
         "--no-auto-start",
         action="store_true",
-        help="首次运行时跳过自动全量爬取与上传，由 UI 或命令行手动触发",
+        help=(
+            "纯手动模式：启动时不爬取、不上传、不建立索引，也不启动定时任务；"
+            "只在界面点击「开始」后执行"
+        ),
     )
     args = parser.parse_args()
 
@@ -3214,7 +3628,10 @@ def main() -> None:
         other_pid = int((pid_file.read_text(encoding="utf-8").strip() or "0"))
     except (OSError, ValueError):
         other_pid = 0
-    if other_pid and other_pid != os.getpid() and _pid_alive(other_pid):
+    other_running = bool(
+        other_pid and other_pid != os.getpid() and _pid_alive(other_pid)
+    )
+    if other_running:
         logger.warning(
             "检测到另一个实例可能还在运行（PID %s，见 %s）。"
             "如果它的监控界面占着端口，本实例的界面会起不来、浏览器里看到的仍是旧界面；"
@@ -3232,16 +3649,42 @@ def main() -> None:
     except OSError as exc:
         logger.warning("写入 PID 文件失败（不影响运行）：%s", exc)
 
+    # 项目从电脑复制到服务器后，状态里的绝对路径可能失效；先按当前输出目录重定位。
+    if not other_running:
+        try:
+            repaired = controller.repair_local_paths()
+            if repaired.get("repaired"):
+                logger.info(
+                    "本地路径修复：%s 个文件（%s）",
+                    repaired["repaired"],
+                    "、".join(
+                        f"{source}:{count}"
+                        for source, count in repaired["by_source"].items()
+                        if count
+                    ),
+                )
+            if repaired.get("unresolved_count"):
+                logger.warning(
+                    "仍有 %s 个本地文件路径无法定位，可在「文件与版本」页手动指定目录修复",
+                    repaired["unresolved_count"],
+                )
+        except Exception:
+            logger.exception("启动本地路径修复失败（不影响运行）")
+
     # 先保留磁盘上的重跑意图。启动对账可能因“总数已齐”清除 first_run_pending，
     # 但这一次 reload 仍须按首次运行强制执行完整年份扫描。
     first_run_requested = state.is_first_run()
     # 首次运行标记：一旦开始就持久化，只有整轮爬完（两个来源都跑完）才清除。
     # 所以首次运行中途被中断，重启后仍然按"首次运行"继续。
-    # 启动先对账：两个来源都已经齐全时，直接清掉首次执行标记与续爬/重试状态。
-    try:
-        controller.reconcile_startup()
-    except Exception:
-        logger.exception("启动对账失败（不影响正常运行）")
+    # 启动先对账：三个来源都已经齐全时，直接清掉首次执行标记与续爬/重试状态。
+    # --no-auto-start 表示纯手动模式：启动时连对账/联网估算都不做。
+    if args.no_auto_start:
+        logger.info("--no-auto-start：跳过启动对账，等待界面手动开始")
+    else:
+        try:
+            controller.reconcile_startup()
+        except Exception:
+            logger.exception("启动对账失败（不影响正常运行）")
     first_run = state.is_first_run() or not bool(
         state.snapshot().get("documents")
     )
@@ -3283,18 +3726,29 @@ def main() -> None:
             monitor_cfg.get("port", 8765),
         )
 
-    controller.start_interval_scheduler()
-    scheduler = None
-    if not args.no_schedule or not args.no_ui:
-        scheduler = start_scheduler(state, config, controller)
+    if args.no_auto_start:
+        logger.info(
+            "--no-auto-start：手动模式，不启动间隔/每日定时任务；"
+            "爬取、上传、索引只在界面点击「开始」后执行"
+        )
+        scheduler = None
     else:
-        logger.info("已跳过定时任务（--no-schedule --no-ui：单次执行模式）")
+        controller.start_interval_scheduler()
+        scheduler = None
+        if not args.no_schedule or not args.no_ui:
+            scheduler = start_scheduler(state, config, controller)
+        else:
+            logger.info("已跳过定时任务（--no-schedule --no-ui：单次执行模式）")
 
     # 首次全量运行必须先完成爬取，再进入日期补全、索引和上传。
     defer_maintenance = first_run and not args.no_auto_start
-    if defer_maintenance:
+    if args.no_auto_start:
         flags = state.get_maintenance_flags()
-        index_ready = all(bool(flags.get(k)) for k in ("ccdi", "bit"))
+        index_ready = all(bool(flags.get(k)) for k in SOURCES)
+        logger.info("--no-auto-start：跳过启动时的索引维护与日期补全")
+    elif defer_maintenance:
+        flags = state.get_maintenance_flags()
+        index_ready = all(bool(flags.get(k)) for k in SOURCES)
         logger.info("首次运行：日期补全与索引将在全量爬取完成后自动执行")
     else:
         index_result = controller.prepare_version_index_on_startup(
@@ -3309,7 +3763,14 @@ def main() -> None:
         not args.no_auto_start and controller.has_interrupted_upload()
     )
     try:
-        if not index_ready and not defer_maintenance:
+        if args.no_auto_start and not (args.crawl_now or args.upload_now):
+            logger.info(
+                "--no-auto-start：本次启动不执行爬取/上传/索引，"
+                "请在界面点击「开始」"
+            )
+        elif not index_ready and not defer_maintenance and not (
+            args.crawl_now or args.upload_now
+        ):
             logger.error("版本索引未就绪，本次启动跳过自动爬取与上传")
         elif first_run and not args.no_auto_start:
             logger.info("首次运行：全量爬取，结束后补日期、建索引并上传")

@@ -27,6 +27,20 @@ from regulation_versions import (
 # （RuntimeError: dictionary changed size during iteration）。
 _lock = threading.RLock()
 
+# 所有采集来源。新增来源时优先改这里，其余按 SOURCES 循环的地方自动生效。
+SOURCES: tuple[str, ...] = ("ccdi", "bit", "dzb")
+SOURCE_LABELS: dict[str, str] = {
+    "ccdi": "中纪检",
+    "bit": "校纪检",
+    "dzb": "党办规范",
+}
+# 来源在输出目录下的一级目录名
+SOURCE_FOLDERS: dict[str, str] = {
+    "ccdi": "中纪检",
+    "bit": "校纪检",
+    "dzb": "党办规范",
+}
+
 
 def _locked(method):
     @wraps(method)
@@ -54,12 +68,13 @@ class CrawlerState:
     @staticmethod
     def _default_data() -> dict[str, Any]:
         return {
-            "last_crawl_time": {"ccdi": None, "bit": None},
-            "last_upload_time": {"ccdi": None, "bit": None},
+            "last_crawl_time": {"ccdi": None, "bit": None, "dzb": None},
+            "last_upload_time": {"ccdi": None, "bit": None, "dzb": None},
             "daily_new_count": {},
             "progress": {
                 "ccdi": {"status": "idle", "current": 0, "total": 0, "message": ""},
                 "bit": {"status": "idle", "current": 0, "total": 0, "message": ""},
+                "dzb": {"status": "idle", "current": 0, "total": 0, "message": ""},
                 "upload": {"status": "idle", "current": 0, "total": 0, "message": ""},
             },
             "alerts": {},
@@ -75,7 +90,7 @@ class CrawlerState:
             # 版本记录与 documents 分离：同一 doc_key 的替换文件也保留旧版本。
             "version_records": {},
             "version_index": {},
-            "version_indices": {"ccdi": {}, "bit": {}},
+            "version_indices": {"ccdi": {}, "bit": {}, "dzb": {}},
             "version_index_meta": {
                 "ready": False,
                 "built_at": None,
@@ -102,6 +117,15 @@ class CrawlerState:
                         "reason": "",
                         "error": "",
                     },
+                    "dzb": {
+                        "ready": False,
+                        "built_at": None,
+                        "document_count": 0,
+                        "dated_documents": 0,
+                        "missing_dates": 0,
+                        "reason": "",
+                        "error": "",
+                    },
                 },
             },
             "source_entry_signatures": {},
@@ -117,6 +141,7 @@ class CrawlerState:
                 "schema_version": 4,
                 "ccdi": False,
                 "bit": False,
+                "dzb": False,
             },
             "backfill_status": {
                 "ccdi": {
@@ -127,6 +152,13 @@ class CrawlerState:
                     "updated_at": None,
                 },
                 "bit": {
+                    "status": "idle",
+                    "current": 0,
+                    "total": 0,
+                    "message": "",
+                    "updated_at": None,
+                },
+                "dzb": {
                     "status": "idle",
                     "current": 0,
                     "total": 0,
@@ -150,11 +182,13 @@ class CrawlerState:
                     self._data = {**self._default_data(), **raw}
                     changed = self._ensure_version_records()
                     migrated = self._migrate_maintenance_schema()
+                    source_keys_added = self._ensure_source_keys()
                     if not migrated:
                         self._merge_backfill_checkpoint()
                     needs_save = bool(
                         migrated
                         or changed
+                        or source_keys_added
                         or "version_records" not in raw
                         or "version_index" not in raw
                         or "version_index_meta" not in raw
@@ -173,6 +207,66 @@ class CrawlerState:
                 pass
         self._loaded_mtime = self._mtime()
 
+    def _ensure_source_keys(self) -> bool:
+        """给旧状态文件补齐新增来源（例如 dzb）的默认键。
+
+        不提升 schema_version：只是加键，不动已有日期/索引/断点。
+        """
+        added = False
+
+        def ensure(mapping: dict, key: str, value: Any) -> None:
+            nonlocal added
+            if key not in mapping:
+                mapping[key] = deepcopy(value)
+                added = True
+
+        for source in SOURCES:
+            ensure(self._data.setdefault("last_crawl_time", {}), source, None)
+            ensure(self._data.setdefault("last_upload_time", {}), source, None)
+            ensure(
+                self._data.setdefault("progress", {}),
+                source,
+                {"status": "idle", "current": 0, "total": 0, "message": ""},
+            )
+            ensure(self._data.setdefault("version_indices", {}), source, {})
+            ensure(
+                self._data.setdefault("maintenance_flags", {}), source, False
+            )
+            ensure(
+                self._data.setdefault("backfill_status", {}),
+                source,
+                {
+                    "status": "idle",
+                    "current": 0,
+                    "total": 0,
+                    "message": "",
+                    "updated_at": None,
+                },
+            )
+            sources = self._data.setdefault("version_index_meta", {}).setdefault(
+                "sources", {}
+            )
+            ensure(
+                sources,
+                source,
+                {
+                    "ready": False,
+                    "built_at": None,
+                    "document_count": 0,
+                    "dated_documents": 0,
+                    "missing_dates": 0,
+                    "reason": "",
+                    "error": "",
+                },
+            )
+        if added:
+            # 新增来源的索引还没建立，整体不能继续宣称“已就绪”；
+            # 启动维护会为它建一次空索引并恢复 ready。
+            meta = self._data.setdefault("version_index_meta", {})
+            meta["ready"] = False
+            meta["reason"] = "检测到新增来源，等待建立索引"
+        return added
+
     def _migrate_maintenance_schema(self) -> bool:
         """升级到新的时效标志流程，并丢弃旧日期补录断点。"""
         flags = self._data.setdefault("maintenance_flags", {})
@@ -190,13 +284,14 @@ class CrawlerState:
             "schema_version": 4,
             "ccdi": False,
             "bit": False,
+            "dzb": False,
         }
         defaults = self._default_data()
         self._data["backfill_status"] = defaults["backfill_status"]
         meta = self._data.setdefault("version_index_meta", {})
         meta["ready"] = False
         meta["reason"] = "维护流程已升级，等待重新核对日期和索引"
-        for source in ("ccdi", "bit"):
+        for source in SOURCES:
             entry = (meta.setdefault("sources", {})).setdefault(source, {})
             entry["ready"] = False
             entry["reason"] = "等待重新核对日期和索引"
@@ -208,8 +303,8 @@ class CrawlerState:
 
     @_locked
     def set_maintenance_flag(self, source: str, value: bool) -> None:
-        if source not in ("ccdi", "bit"):
-            raise ValueError("source 必须为 ccdi 或 bit")
+        if source not in SOURCES:
+            raise ValueError(f"source 必须为 {'/'.join(SOURCES)}")
         flags = self._data.setdefault("maintenance_flags", {})
         flags["schema_version"] = 4
         flags[source] = bool(value)
@@ -219,8 +314,8 @@ class CrawlerState:
     def set_all_maintenance_flags(self, value: bool) -> None:
         flags = self._data.setdefault("maintenance_flags", {})
         flags["schema_version"] = 4
-        flags["ccdi"] = bool(value)
-        flags["bit"] = bool(value)
+        for source in SOURCES:
+            flags[source] = bool(value)
         self.save()
 
     def _read_backfill_checkpoint(self) -> dict[str, Any]:
@@ -239,7 +334,7 @@ class CrawlerState:
         if not checkpoint:
             return
         status = self._data.setdefault("backfill_status", {})
-        for source in ("ccdi", "bit"):
+        for source in SOURCES:
             row = checkpoint.get(source)
             if isinstance(row, dict):
                 status.setdefault(source, {}).update(row)
@@ -312,32 +407,30 @@ class CrawlerState:
                 changed = True
         return changed
 
-    def _index_date_stats(self) -> dict[str, dict[str, Any]]:
+    def _index_date_stats(self, *, local_only: bool = False) -> dict[str, dict[str, Any]]:
         docs = self._data.get("documents") or {}
         sources = {
-            "ccdi": {
+            source: {
                 "total": 0,
                 "dated": 0,
                 "missing": 0,
                 "versions": 0,
                 "filename_dated": 0,
-            },
-            "bit": {
-                "total": 0,
-                "dated": 0,
-                "missing": 0,
-                "versions": 0,
-                "filename_dated": 0,
-            },
+            }
+            for source in SOURCES
         }
         for record in (self._data.get("version_records") or {}).values():
             if not isinstance(record, dict):
+                continue
+            if local_only and not record.get("pdf_path"):
                 continue
             source = str(record.get("source") or "")
             if source in sources:
                 sources[source]["versions"] += 1
         for doc_key, meta in docs.items():
             if not isinstance(meta, dict):
+                continue
+            if local_only and not meta.get("pdf_path"):
                 continue
             source = str(meta.get("source") or "")
             if source not in sources:
@@ -357,23 +450,26 @@ class CrawlerState:
         ready: bool = True,
         reason: str = "",
         source_errors: dict[str, str] | None = None,
+        local_only: bool = True,
     ) -> None:
         records = self._data.setdefault("version_records", {})
         source_errors = source_errors or {}
         indices: dict[str, dict[str, Any]] = {}
         combined: dict[str, dict[str, Any]] = {}
-        for source in ("ccdi", "bit"):
+        for source in SOURCES:
             source_records = {
                 version_id: record
                 for version_id, record in records.items()
-                if isinstance(record, dict) and record.get("source") == source
+                if isinstance(record, dict)
+                and record.get("source") == source
+                and (not local_only or bool(record.get("pdf_path")))
             }
             index = build_version_index(source_records)
             indices[source] = index
             combined.update(index)
         self._data["version_indices"] = indices
         self._data["version_index"] = combined
-        source_stats = self._index_date_stats()
+        source_stats = self._index_date_stats(local_only=local_only)
         total = sum(int(v["total"]) for v in source_stats.values())
         dated = sum(int(v["dated"]) for v in source_stats.values())
         missing = sum(int(v["missing"]) for v in source_stats.values())
@@ -401,7 +497,7 @@ class CrawlerState:
             }
         overall_ready = all(item["ready"] for item in source_meta.values())
         overall_reason = reason or (
-            "中纪检、校纪检索引均已建立"
+            "各来源索引均已建立"
             if overall_ready
             else "；".join(
                 f"{source}: {item['reason']}"
@@ -427,9 +523,12 @@ class CrawlerState:
         reason: str = "",
         source_errors: dict[str, str] | None = None,
     ) -> None:
-        """用当前版本记录生成最终索引（日期补录完成后调用一次）。"""
+        """用当前版本记录生成最终索引（只统计本地仍存在的文件）。"""
         self._rebuild_version_index(
-            ready=ready, reason=reason, source_errors=source_errors
+            ready=ready,
+            reason=reason,
+            source_errors=source_errors,
+            local_only=True,
         )
         self.save()
 
@@ -444,23 +543,25 @@ class CrawlerState:
         require_all_dates: bool = True,
     ) -> None:
         """只重建一个来源的索引；另一来源的索引与建立时间保持不变。"""
-        if source not in ("ccdi", "bit"):
-            raise ValueError("source 必须为 ccdi 或 bit")
+        if source not in SOURCES:
+            raise ValueError(f"source 必须为 {'/'.join(SOURCES)}")
         records = self._data.setdefault("version_records", {})
         source_records = {
             version_id: record
             for version_id, record in records.items()
-            if isinstance(record, dict) and record.get("source") == source
+            if isinstance(record, dict)
+            and record.get("source") == source
+            and bool(record.get("pdf_path"))
         }
         index = build_version_index(source_records)
         indices = self._data.setdefault("version_indices", {})
         indices[source] = index
         combined: dict[str, dict[str, Any]] = {}
-        for key in ("ccdi", "bit"):
+        for key in SOURCES:
             combined.update(indices.get(key) or {})
         self._data["version_index"] = combined
 
-        stats = self._index_date_stats()[source]
+        stats = self._index_date_stats(local_only=True)[source]
         source_ready = bool(
             ready and (not require_all_dates or int(stats["missing"]) == 0)
         )
@@ -479,8 +580,8 @@ class CrawlerState:
             ),
             "error": str(error or ""),
         }
-        # 尚未单独建立过的另一来源保持未就绪。
-        for other in ("ccdi", "bit"):
+        # 尚未单独建立过的来源保持未就绪。
+        for other in SOURCES:
             sources.setdefault(
                 other,
                 {
@@ -527,7 +628,7 @@ class CrawlerState:
         meta["ready"] = False
         meta["reason"] = str(reason or "版本索引需要重建")
         sources = meta.setdefault("sources", {})
-        for source in ("ccdi", "bit"):
+        for source in SOURCES:
             entry = sources.setdefault(source, {})
             entry["ready"] = False
             entry["reason"] = str(reason or "版本索引需要重建")
@@ -537,8 +638,8 @@ class CrawlerState:
     @_locked
     def mark_source_index_pending(self, source: str, reason: str) -> None:
         """只将指定来源标记为待重建，保留另一来源已完成索引。"""
-        if source not in ("ccdi", "bit"):
-            raise ValueError("source 必须为 ccdi 或 bit")
+        if source not in SOURCES:
+            raise ValueError(f"source 必须为 {'/'.join(SOURCES)}")
         meta = self._data.setdefault("version_index_meta", {})
         sources = meta.setdefault("sources", {})
         entry = sources.setdefault(source, {})
@@ -546,7 +647,7 @@ class CrawlerState:
         entry["reason"] = str(reason or "版本索引需要重建")
         meta["ready"] = all(
             bool((sources.get(name) or {}).get("ready"))
-            for name in ("ccdi", "bit")
+            for name in SOURCES
         )
         meta["reason"] = f"{source}: {entry['reason']}"
         self.save()
@@ -664,8 +765,8 @@ class CrawlerState:
     @_locked
     def reset_backfill_progress(self, source: str) -> None:
         """清空指定来源的年份补全进度和断点，下一次从第一页开始。"""
-        if source not in ("ccdi", "bit"):
-            raise ValueError("source 必须为 ccdi 或 bit")
+        if source not in SOURCES:
+            raise ValueError(f"source 必须为 {'/'.join(SOURCES)}")
         status = self._data.setdefault("backfill_status", {})
         status[source] = {
             "status": "idle",
@@ -1205,7 +1306,7 @@ class CrawlerState:
     @_locked
     def fill_missing_dates_from_filenames(
         self,
-        sources: tuple[str, ...] = ("ccdi", "bit"),
+        sources: tuple[str, ...] = SOURCES,
         *,
         rebuild_index: bool = False,
     ) -> dict[str, int]:
@@ -1215,6 +1316,8 @@ class CrawlerState:
         counts = {source: 0 for source in sources}
         for meta in docs.values():
             if not isinstance(meta, dict) or meta.get("publish_date"):
+                continue
+            if not str(meta.get("pdf_path") or "").strip():
                 continue
             source = str(meta.get("source") or "")
             if source not in counts:
@@ -1495,6 +1598,9 @@ class CrawlerState:
         for key, meta in self._data.get("documents", {}).items():
             if meta.get("source") != source:
                 continue
+            # 只上传真正落盘的本地文件
+            if not str(meta.get("pdf_path") or "").strip():
+                continue
             if meta.get("uploaded_at"):
                 continue
             version_id = str(meta.get("version_id") or "")
@@ -1544,6 +1650,214 @@ class CrawlerState:
         return {str(k): dict(v) for k, v in data.items() if isinstance(v, dict)}
 
     @_locked
+    def repair_local_paths(
+        self,
+        output_dir: Path,
+        *,
+        extra_roots: dict[str, list[Path]] | None = None,
+    ) -> dict[str, Any]:
+        """修复从旧电脑复制到服务器后失效的本地 PDF 路径。
+
+        旧路径里的 ``\\`` / ``/`` 都会归一化，按来源目录（中纪检/校纪检/党办规范）
+        之后相对路径重定位到当前 output_dir；也支持为某个来源额外指定根目录。
+        """
+        root = Path(output_dir).resolve()
+        extra_roots = extra_roots or {}
+        docs = self._data.setdefault("documents", {})
+        records = self._data.setdefault("version_records", {})
+        used_paths: set[str] = set()
+        for meta in docs.values():
+            if not isinstance(meta, dict):
+                continue
+            raw = str(meta.get("pdf_path") or "")
+            if not raw:
+                continue
+            try:
+                resolved = str(Path(raw).resolve())
+            except OSError:
+                continue
+            if Path(raw).is_file():
+                used_paths.add(resolved)
+        repaired: dict[str, int] = {source: 0 for source in SOURCES}
+        unresolved: list[str] = []
+        unresolved_total = 0
+        marker_map = {
+            "ccdi": {"中纪检"},
+            "bit": {"校纪检"},
+            "dzb": {"党办规范", "党办规范性文件"},
+        }
+        for source in SOURCES:
+            marker_map[source].add(SOURCE_FOLDERS.get(source, ""))
+        for doc_key, meta in docs.items():
+            if not isinstance(meta, dict):
+                continue
+            raw = str(meta.get("pdf_path") or "")
+            if not raw:
+                continue
+            try:
+                if Path(raw).is_file():
+                    continue
+            except OSError:
+                pass
+            source = str(meta.get("source") or "")
+            if source not in SOURCES:
+                continue
+            normalized = raw.replace("\\", "/")
+            parts = [part for part in normalized.split("/") if part]
+            marker_index = -1
+            for index, part in enumerate(parts):
+                if part in marker_map[source]:
+                    marker_index = index
+                    break
+            rel_parts = parts[marker_index + 1 :] if marker_index >= 0 else [parts[-1]] if parts else []
+            rel = Path(*rel_parts) if rel_parts else Path(parts[-1]) if parts else Path("")
+            search_roots: list[Path] = [
+                root / SOURCE_FOLDERS.get(source, source),
+                root,
+            ]
+            search_roots.extend(Path(p) for p in extra_roots.get(source, []))
+            candidates: list[Path] = []
+            for base in search_roots:
+                if rel.parts:
+                    candidates.append(base / rel)
+                if base.name in marker_map[source] and rel.parts:
+                    candidates.append(base / rel)
+            candidates.append(root / SOURCE_FOLDERS.get(source, source) / Path(raw).name)
+            chosen: Path | None = None
+            for candidate in candidates:
+                try:
+                    if not candidate.is_file():
+                        continue
+                    resolved = str(candidate.resolve())
+                except OSError:
+                    continue
+                if resolved in used_paths:
+                    continue
+                chosen = candidate
+                break
+            if chosen is None:
+                # 相对路径对不上时，按文件名在来源目录/额外根目录里找唯一文件
+                matches: list[Path] = []
+                for base in search_roots:
+                    if not base.is_dir():
+                        continue
+                    try:
+                        for candidate in base.rglob(Path(raw).name):
+                            if candidate.is_file():
+                                matches.append(candidate)
+                    except OSError:
+                        continue
+                unique = {
+                    str(path.resolve()) for path in matches if path.is_file()
+                }
+                if len(unique) == 1:
+                    chosen = Path(next(iter(unique)))
+            if chosen is None:
+                unresolved_total += 1
+                if len(unresolved) < 50:
+                    unresolved.append(raw)
+                continue
+            resolved = str(chosen.resolve())
+            old = str(meta.get("pdf_path") or "")
+            meta["pdf_path"] = resolved
+            version_id = str(meta.get("version_id") or "")
+            for record in records.values():
+                if not isinstance(record, dict):
+                    continue
+                if (
+                    str(record.get("version_id") or "") == version_id
+                    or str(record.get("document_key") or "") == str(doc_key)
+                    or str(record.get("pdf_path") or "") == old
+                ):
+                    record["pdf_path"] = resolved
+            used_paths.add(resolved)
+            repaired[source] += 1
+        total = sum(repaired.values())
+        if total:
+            self._rebuild_version_index()
+            self.save()
+        return {
+            "repaired": total,
+            "by_source": repaired,
+            "unresolved": unresolved,
+            "unresolved_count": unresolved_total,
+            "output_dir": str(root),
+        }
+
+    @_locked
+    def import_backup_files(
+        self,
+        entries: list[dict[str, Any]],
+        *,
+        rebuild_index: bool = True,
+    ) -> dict[str, str]:
+        """把备份目录里的中纪检/校纪检文件补登记到当前状态。
+
+        返回 {文件绝对路径: doc_key}；已登记过的文件直接复用原 doc_key，
+        不会重复创建版本。只登记文件，不改变上传/解析状态。
+        """
+        docs = self._data.setdefault("documents", {})
+        records = self._data.setdefault("version_records", {})
+        known_paths: dict[str, str] = {}
+        for doc_key, meta in docs.items():
+            if isinstance(meta, dict) and meta.get("pdf_path"):
+                try:
+                    known_paths[str(Path(meta["pdf_path"]).resolve())] = str(doc_key)
+                except OSError:
+                    continue
+        result: dict[str, str] = {}
+        imported = 0
+        for entry in entries:
+            raw_path = str(entry.get("path") or "").strip()
+            if not raw_path:
+                continue
+            path = Path(raw_path)
+            try:
+                resolved = str(path.resolve())
+                if not path.is_file():
+                    continue
+                crawled_at = datetime.fromtimestamp(path.stat().st_mtime).replace(
+                    microsecond=0
+                ).isoformat()
+            except OSError:
+                continue
+            source = str(entry.get("source") or "")
+            if source not in SOURCES:
+                continue
+            if resolved in known_paths:
+                result[resolved] = known_paths[resolved]
+                continue
+            digest = hashlib.sha1(resolved.encode("utf-8")).hexdigest()[:16]
+            doc_key = f"local:{digest}"
+            meta: dict[str, Any] = {
+                "source": source,
+                "title": str(entry.get("title") or path.stem),
+                "url": "",
+                "pdf_path": resolved,
+                "category_path": str(entry.get("category_path") or ""),
+                "crawled_at": crawled_at,
+                "uploaded_at": None,
+                "upload_dataset_id": None,
+                "ragflow_document_id": None,
+                "parse_status": "UNSTART",
+                "publish_date": str(entry.get("publish_date") or ""),
+                "date_precision": str(entry.get("date_precision") or ""),
+                "date_source": "filename" if entry.get("publish_date") else "",
+                "imported_from_backup": True,
+            }
+            record = self._document_version_record(doc_key, meta)
+            docs[doc_key] = meta
+            records[record["version_id"]] = record
+            known_paths[resolved] = doc_key
+            result[resolved] = doc_key
+            imported += 1
+        if imported:
+            if rebuild_index:
+                self._rebuild_version_index()
+            self.save()
+        return result
+
+    @_locked
     def import_unregistered_local_files(
         self, output_dir: Path, *, rebuild_index: bool = True
     ) -> int:
@@ -1557,7 +1871,8 @@ class CrawlerState:
         }
         records = self._data.setdefault("version_records", {})
         imported = 0
-        for source, folder_name in (("ccdi", "中纪检"), ("bit", "校纪检")):
+        for source in SOURCES:
+            folder_name = SOURCE_FOLDERS.get(source, source)
             source_root = root / folder_name
             if not source_root.is_dir():
                 continue
@@ -1568,10 +1883,21 @@ class CrawlerState:
                     continue
                 if resolved in known_paths or not path.is_file():
                     continue
+                # 党办规范的新文件名是 [文件种类][年份] 标题.pdf：先把分类和年份取出来，
+                # 免得被后面的「去序号」规则连年份一起删掉。
+                name_category = ""
+                name_year = ""
+                stem = path.stem
+                if source == "dzb":
+                    name_match = re.match(
+                        r"^\[([^\]]+)\]\[(\d{4})\]\s*(.+)$", stem
+                    )
+                    if name_match:
+                        name_category, name_year, stem = name_match.groups()
                 stem = re.sub(
                     r"^(?:.*?)?\[\d+\]\s+",
                     "",
-                    path.stem,
+                    stem,
                 )
                 stem = re.sub(r"_\d{8}(?:_\d+)?$", "", stem)
                 stem = re.sub(r"_\d{4}(?:_\d+)?$", "", stem)
@@ -1582,6 +1908,8 @@ class CrawlerState:
                     if parts and parts[0] == folder_name:
                         parts = parts[1:]
                     category = Path(*parts).as_posix() if parts else ""
+                    if name_category and not category:
+                        category = name_category
                     crawled_at = datetime.fromtimestamp(path.stat().st_mtime).replace(
                         microsecond=0
                     ).isoformat()
@@ -1610,11 +1938,17 @@ class CrawlerState:
                         "-".join(date_match.groups())
                     )
                     meta["date_precision"] = "day"
+                    meta["date_source"] = "filename"
+                elif name_year:
+                    meta["publish_date"] = name_year
+                    meta["date_precision"] = "year"
+                    meta["date_source"] = "filename"
                 else:
                     year_match = re.search(r"_((?:19|20)\d{2})(?:_\d+)?$", path.stem)
                     if year_match:
                         meta["publish_date"] = year_match.group(1)
                         meta["date_precision"] = "year"
+                        meta["date_source"] = "filename"
                 record = self._document_version_record(doc_key, meta)
                 docs[doc_key] = meta
                 records[record["version_id"]] = record
@@ -1629,17 +1963,32 @@ class CrawlerState:
     @_locked
     def version_families(self, *, multi_only: bool = True) -> list[dict[str, Any]]:
         result = []
+        records = self._data.get("version_records") or {}
         for entry in (self._data.get("version_index") or {}).values():
             if not isinstance(entry, dict):
                 continue
             versions = entry.get("versions") or []
             if multi_only and len(versions) <= 1:
                 continue
+            enriched = []
+            for version in versions:
+                row = dict(version)
+                record = records.get(str(row.get("version_id") or "")) or {}
+                # 供「多版本文件替换记录」显示：是否上传、是否被新版本取代并从库中删除
+                for key in (
+                    "uploaded_at",
+                    "upload_dataset_id",
+                    "ragflow_document_id",
+                    "parse_status",
+                    "superseded_deleted_at",
+                ):
+                    row[key] = record.get(key)
+                enriched.append(row)
             result.append(
                 {
                     **entry,
                     "versions": sorted(
-                        [dict(v) for v in versions],
+                        enriched,
                         key=lambda v: (
                             1 if v.get("is_latest") else 0,
                             str(v.get("publish_date") or ""),

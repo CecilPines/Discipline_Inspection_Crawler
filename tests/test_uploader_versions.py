@@ -10,6 +10,7 @@ from crawler_state import CrawlerState
 from ragflow_kb_uploader import (
     RagflowKbUploader,
     migrate_dataset_libraries,
+    run_scheduled_uploads,
     upload_pending_for_source,
 )
 
@@ -443,6 +444,7 @@ class UploadVersionTests(unittest.TestCase):
             "ragflow": {
                 "dataset_name_ccdi": "中纪检",
                 "dataset_name_bit": "校纪检",
+                "dataset_name_dzb": "党办规范性文件",
                 "dataset_id_ccdi": "old-ccdi",
                 "dataset_id_bit": "old-bit",
                 "chunk_method": "laws",
@@ -456,15 +458,15 @@ class UploadVersionTests(unittest.TestCase):
                 "upload_batch_size": 1,
             },
         }
-        persisted: list[tuple[str, str]] = []
+        persisted: list[tuple[str, str, str]] = []
         result = migrate_dataset_libraries(
             self.state,
             config,
             fake,
-            dataset_created_callback=lambda a, b: persisted.append((a, b)),
+            dataset_created_callback=lambda a, b, c: persisted.append((a, b, c)),
         )
         self.assertEqual(set(fake.deleted), {"old-ccdi", "old-bit"})
-        self.assertEqual(persisted, [("new-1", "new-2")])
+        self.assertEqual(persisted, [("new-1", "new-2", "new-3")])
         self.assertEqual(fake.started, ["doc-1"])
         doc = self.state.snapshot()["documents"]["ccdi:10"]
         self.assertEqual(doc["upload_dataset_id"], result["dataset_id_ccdi"])
@@ -510,6 +512,33 @@ class UploadVersionTests(unittest.TestCase):
             uploader.stopped["bit-ds"],
             ["bit-ds-running", "bit-ds-queued"],
         )
+
+
+class UploadScopeTests(unittest.TestCase):
+    def test_selected_sources_only_upload_those_datasets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = CrawlerState(Path(tmp) / "state.json")
+            config = {
+                "ragflow": {"base_url": "http://example", "api_key": "key"},
+                "upload": {},
+            }
+            with patch(
+                "ragflow_kb_uploader.RagflowKbUploader"
+            ) as uploader_cls, patch(
+                "ragflow_kb_uploader.upload_pending_for_source", return_value=0
+            ) as upload_source:
+                uploader = uploader_cls.return_value
+                uploader.ensure_dataset_id.side_effect = ["id-ccdi", "id-dzb"]
+                result = run_scheduled_uploads(
+                    state, config, sources=["ccdi", "dzb"]
+                )
+            self.assertEqual(result, {"ccdi": 0, "bit": 0, "dzb": 0})
+            self.assertEqual(uploader.ensure_dataset_id.call_count, 2)
+            self.assertEqual(upload_source.call_count, 2)
+            self.assertEqual(
+                [call.args[0] for call in upload_source.call_args_list],
+                ["ccdi", "dzb"],
+            )
 
 
 if __name__ == "__main__":

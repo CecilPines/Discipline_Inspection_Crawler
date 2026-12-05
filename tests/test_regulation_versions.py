@@ -147,6 +147,47 @@ class StateVersionTests(unittest.TestCase):
         superseded = self.state.superseded_uploaded_versions("bit:same")
         self.assertEqual(superseded[0]["ragflow_document_id"], "doc-old")
 
+    def test_loading_old_state_adds_new_source_keys(self):
+        state_path = Path(self.tmp.name) / "old_state.json"
+        state_path.write_text(
+            json.dumps(
+                {
+                    "maintenance_flags": {
+                        "schema_version": 4,
+                        "ccdi": True,
+                        "bit": True,
+                    },
+                    "documents": {},
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        state = CrawlerState(state_path)
+        snap = state.snapshot()
+        for source in ("ccdi", "bit", "dzb"):
+            self.assertIn(source, snap["progress"])
+            self.assertIn(source, snap["version_indices"])
+            self.assertIn(source, snap["maintenance_flags"])
+            self.assertIn(source, snap["version_index_meta"]["sources"])
+            self.assertIn(source, snap["last_crawl_time"])
+        # 只补默认键，不改已有标志
+        self.assertTrue(snap["maintenance_flags"]["ccdi"])
+        self.assertTrue(snap["maintenance_flags"]["bit"])
+
+    def test_import_dzb_pdf_recovers_category_and_year(self):
+        folder = Path(self.tmp.name) / "党办规范" / "党委文件"
+        folder.mkdir(parents=True)
+        pdf = folder / "[党委文件][2026] 关于加强党建带团建工作的实施意见.pdf"
+        pdf.write_bytes(b"%PDF-1.4\n")
+        imported = self.state.import_unregistered_local_files(Path(self.tmp.name))
+        self.assertEqual(imported, 1)
+        doc = self.state.list_documents("dzb")[0]
+        self.assertEqual(doc["title"], "关于加强党建带团建工作的实施意见")
+        self.assertEqual(doc["publish_date"], "2026")
+        self.assertEqual(doc["date_precision"], "year")
+        self.assertEqual(doc["category_path"], "党委文件")
+
     def test_import_unregistered_local_pdf(self):
         folder = Path(self.tmp.name) / "中纪检" / "条例"
         folder.mkdir(parents=True)
@@ -158,6 +199,34 @@ class StateVersionTests(unittest.TestCase):
         self.assertEqual(docs[0]["title"], "本地规定")
         self.assertEqual(docs[0]["publish_date"], "2024-03-04")
         self.assertEqual(docs[0]["category_path"], "条例")
+
+    def test_index_only_contains_documents_with_local_path(self):
+        self.state.register_document(
+            "dzb:local",
+            source="dzb",
+            title="本地文件",
+            url="https://example/local",
+            pdf_path="/tmp/local.pdf",
+            publish_date="2026",
+        )
+        # 只有网页条目、没有落盘路径的登记不应进入索引
+        self.state.register_document(
+            "dzb:webonly",
+            source="dzb",
+            title="仅网页存在",
+            url="https://example/webonly",
+            pdf_path="",
+            publish_date="2026",
+        )
+        self.state.rebuild_version_index()
+        families = self.state.snapshot()["version_indices"]["dzb"]
+        titles = [
+            version["title"]
+            for family in families.values()
+            for version in family.get("versions", [])
+        ]
+        self.assertIn("本地文件", titles)
+        self.assertNotIn("仅网页存在", titles)
 
     def test_dates_can_be_backfilled_before_final_index_rebuild(self):
         self.state.register_document(
@@ -197,7 +266,9 @@ class StateVersionTests(unittest.TestCase):
         )
         self.state.rebuild_version_index()
         snap = self.state.snapshot()
-        self.assertEqual(set(snap["version_indices"]), {"ccdi", "bit"})
+        self.assertEqual(
+            set(snap["version_indices"]), {"ccdi", "bit", "dzb"}
+        )
         self.assertTrue(snap["version_index_meta"]["sources"]["ccdi"]["ready"])
         self.assertTrue(snap["version_index_meta"]["sources"]["bit"]["ready"])
         self.assertTrue(
@@ -276,7 +347,7 @@ class StateVersionTests(unittest.TestCase):
         migrated = CrawlerState(state_path)
         self.assertEqual(
             migrated.get_maintenance_flags(),
-            {"schema_version": 4, "ccdi": False, "bit": False},
+            {"schema_version": 4, "ccdi": False, "bit": False, "dzb": False},
         )
         self.assertFalse(checkpoint_path.exists())
 
